@@ -31,6 +31,7 @@ import { can, device } from "../device";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
 import { importLut, loadAllLuts } from "../luts";
 import { db, requestPersistentStorage } from "../idb";
+import { PHONE_LAYOUT_QUERY } from "../playback";
 import {
   AUTOSAVE_DEBOUNCE_MS,
   AUTOSAVE_MAX_WAIT_MS,
@@ -204,13 +205,15 @@ function queueProxyBuilds(
 }
 
 function useIsMobile() {
+  // The rule itself lives in playback.ts (isPhoneLayout) so it can be tested
+  // without a browser. In short: width switches to the phone layout, height only
+  // does when the device also reports a coarse pointer, so a short desktop window
+  // no longer loses its panels.
   const [m, setM] = useState(() =>
-    typeof window !== "undefined"
-      ? window.matchMedia("(max-width: 767px), (max-height: 500px)").matches
-      : false,
+    typeof window !== "undefined" ? window.matchMedia(PHONE_LAYOUT_QUERY).matches : false,
   );
   useEffect(() => {
-    const q = window.matchMedia("(max-width: 767px), (max-height: 500px)");
+    const q = window.matchMedia(PHONE_LAYOUT_QUERY);
     const fn = (e: MediaQueryListEvent) => setM(e.matches);
     q.addEventListener("change", fn);
     return () => q.removeEventListener("change", fn);

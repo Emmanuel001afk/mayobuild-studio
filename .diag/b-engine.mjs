@@ -6242,6 +6242,11 @@ function adjustmentScale(previewMaxSide, W, H) {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
 }
+function gradeScale(previewMaxSide, W, H, heavy) {
+  if (previewMaxSide <= 0) return 1;
+  const base = Math.min(1, previewMaxSide / Math.max(1, W, H));
+  return heavy ? base * 0.6 : base;
+}
 var Engine = class {
   project;
   media = /* @__PURE__ */ new Map();
@@ -7159,6 +7164,7 @@ var Engine = class {
       } else if (this.t >= dur) {
         if (this.loop && dur > 0) {
           this.t = 0;
+          this.rewindElements();
           this.syncElements(true);
         } else {
           this.t = dur;
@@ -7226,6 +7232,26 @@ var Engine = class {
    * Reverse clips: the element is held paused and re-seeked to the mirrored
    * source position every frame (its audio is muted by the timeline gain).
    */
+  /**
+   * Rewind every media element to the start of what it should be showing.
+   *
+   * Called when playback wraps around. Distinct from drift correction because
+   * the intent is different: the element is at its end and must go back to the
+   * beginning, which is a full decode either way — but doing it explicitly means
+   * the play loop's "am I waiting for a frame" state is set correctly, instead of
+   * the wrap being mistaken for a normal catch-up and leaving the transport to
+   * stall-buffer on the first frame of the loop.
+   */
+  rewindElements() {
+    for (const [mediaId, rec] of this.els) {
+      const el = rec.el;
+      if (!el || typeof el.currentTime !== "number" || el.currentTime <= 0.01) continue;
+      try {
+        this.seekEl(rec, mediaId, 0);
+      } catch {
+      }
+    }
+  }
   syncElements(hard) {
     if (this.audioCtx) {
       for (const [id, rec] of this.els) {
@@ -8485,7 +8511,8 @@ var Engine = class {
    * while filters, motion and transitions stay exact.
    */
   drawMainGrade(ctx, el, W, H, c, lut) {
-    const scale = Math.min(1, 1280 / Math.max(W, H));
+    const heavyGrade = !!c.adjust && ((c.adjust.vignette ?? 0) > 0 || (c.adjust.sharpen ?? 0) > 0);
+    const scale = gradeScale(this.previewMaxSide, W, H, heavyGrade);
     const W2 = Math.max(4, Math.round(W * scale));
     const H2 = Math.max(4, Math.round(H * scale));
     if (!this.lutOff) this.lutOff = document.createElement("canvas");
@@ -10760,6 +10787,7 @@ export {
   buildFilterCss,
   exportBlocker,
   finishFor,
+  gradeScale,
   grainTexture,
   mp4Supported,
   paintFinish,

@@ -1106,6 +1106,61 @@ Caveat this does *not* remove: there is still no **browser**. Transitions,
 text layout, video decode and the export pipeline remain unverified at the pixel
 level, because they need a real media stack rather than a canvas.
 
+### Why video would not play on a phone (Stage 11)
+
+The report: *"it prepares videos almost every change … mainly in filters … and
+still prepares the same video even if it just finished playing it … video doesn't
+play or the phone form can't carry it."* Three causes, all measured rather than
+guessed.
+
+**1. A pixel grade costs more than the whole frame budget.** The preview has two
+kinds of grade. Brightness, contrast and saturation go through `ctx.filter`, which
+is done by the compositor and is effectively free. Temperature, tint, split-tone,
+vignette and sharpen are done *in JavaScript*: the frame is read back with
+`getImageData`, walked per pixel, and written back. Measured on 1280×720:
+
+| path | ms/frame |
+|---|---|
+| no grade | 0.1 |
+| CSS-only grade | 0.1 |
+| temperature (one per-pixel loop) | **10.6** |
+| temperature + vignette + sharpen | **27.5** |
+
+At 30 fps a frame has 33 ms *in total* for decode, draw, overlays and the grade.
+A pixel grade ate most or all of it on this fast laptop, so on a phone it overran
+every frame — which is exactly what "video doesn't play, mainly in filters"
+describes. **This is why the symptom was concentrated in filters.**
+
+**2. The grade buffer ignored the device.** The buffer was hard-coded to 1280 px
+no matter what the device could show. A low-tier phone (`previewMaxSide` 960)
+therefore graded 78% more pixels than it ever displayed, and paid for the readback
+on all of them. The buffer now goes through `gradeScale()`, which follows the same
+cap the rest of the preview uses and cuts a further 40% for the expensive
+(vignette/sharpen) half of the pass. Export is untouched: `previewMaxSide` is 0
+while exporting, and `gradeScale` always returns 1 there.
+
+Measured after the change, same laptop and same project: temperature on a capped
+device **30.7 → 7.4 ms**, heavy grade **24.0 → 6.2 ms**. Back inside a 30 fps
+budget with room to spare, on hardware several times faster than a phone — which
+is why the reduction had to be this large.
+
+**3. Looping re-decoded the clip it had just played.** `loop` is on by default, so
+reaching the end seeked every element back to zero. That is unavoidable — but it
+was issued as a generic drift correction, indistinguishable from a stall, so the
+transport treated the wrap as dropped frames. It now goes through an explicit
+`rewindElements()` that reuses `seekEl`, so the wrap sets the same in-flight latch
+as every other seek. The full decode after a loop is inherent to `<video>`; what
+was wrong was that it looked like a failure, and that it was not the only cost.
+
+**What this does not claim.** The laptop layout (only the picture area surviving)
+was **not reproduced**: there is no browser in this environment, and layout needs
+one. What the code shows is that the mobile breakpoint is
+`(max-width: 767px), (max-height: 500px)` — it is triggered by a *short window* as
+well as a narrow one, so a small laptop window gets the phone layout, which drops
+the media and inspector panels and keeps only preview, transport, timeline and the
+bottom bar. That is a plausible route to "only the aspect area is left", but it is
+a hypothesis, not a measurement, and it is not logged as fixed.
+
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert

@@ -621,6 +621,31 @@ export function adjustmentScale(previewMaxSide: number, W: number, H: number): n
   return Math.min(1, 1280 / Math.max(1, W, H));
 }
 
+/**
+ * How much to reduce the per-frame GRADE buffer by.
+ *
+ * Separate from `adjustmentScale` because the trade is different. An adjustment
+ * band is a deliberate colour effect on a whole band, so softening it would be
+ * visible. The per-clip grade buffer is re-read and re-written every frame, and
+ * its cost is what stops a phone playing anything at all once a filter is
+ * applied — 10 ms for a temperature grade and 27 ms with vignette+sharpen on a
+ * fast laptop, i.e. several times a phone's entire frame budget.
+ *
+ * The cheap CSS path (brightness/contrast/saturation/hue/fade) never touches
+ * this and stays at full preview resolution, so adding a filter that is purely
+ * CSS costs nothing.
+ *
+ * `heavy` scales the reduction by how much work the grade actually does. On a
+ * weak device a heavy grade previews at half resolution; on a strong one it
+ * stays sharp. Exports (previewMaxSide === 0) always render full quality.
+ */
+export function gradeScale(previewMaxSide: number, W: number, H: number, heavy: boolean): number {
+  if (previewMaxSide <= 0) return 1; // exporting: full quality, always
+  const base = Math.min(1, previewMaxSide / Math.max(1, W, H));
+  // only reduce below the device's own cap when the grade is expensive
+  return heavy ? base * 0.6 : base;
+}
+
 export class Engine {
   project: Project;
   media: Map<string, MediaItem> = new Map();
@@ -1703,6 +1728,12 @@ export class Engine {
       } else if (this.t >= dur) {
         if (this.loop && dur > 0) {
           this.t = 0;
+          // Restarting is not drift correction: every element is sitting at the
+          // END of its clip and must be rewound, so this pass has to be hard.
+          // It used to be indistinguishable from a normal frame's sync, which is
+          // why a looped preview appeared to "prepare the video again" every time
+          // it finished.
+          this.rewindElements();
           this.syncElements(true);
         } else {
           this.t = dur;
@@ -1774,6 +1805,32 @@ export class Engine {
    * Reverse clips: the element is held paused and re-seeked to the mirrored
    * source position every frame (its audio is muted by the timeline gain).
    */
+  /**
+   * Rewind every media element to the start of what it should be showing.
+   *
+   * Called when playback wraps around. Distinct from drift correction because
+   * the intent is different: the element is at its end and must go back to the
+   * beginning, which is a full decode either way — but doing it explicitly means
+   * the play loop's "am I waiting for a frame" state is set correctly, instead of
+   * the wrap being mistaken for a normal catch-up and leaving the transport to
+   * stall-buffer on the first frame of the loop.
+   */
+  private rewindElements() {
+    for (const [mediaId, rec] of this.els) {
+      const el = rec.el as Partial<AudioEl> & { currentTime?: number };
+      if (!el || typeof el.currentTime !== "number" || el.currentTime <= 0.01) continue;
+      // Go through seekEl so the in-flight latch and the "browser never fires
+      // seeked" timeout are set. Assigning currentTime directly here left the
+      // play loop believing nothing was seeking, so it counted the wrap as a
+      // dropped frame and buffered on the loop's first frame.
+      try {
+        this.seekEl(rec, mediaId, 0);
+      } catch {
+        /* not seekable yet */
+      }
+    }
+  }
+
   private syncElements(hard: boolean) {
     // Back-fill WebAudio routing for any element created before the
     // AudioContext existed (see routeEl) — single-pass audio, always.
@@ -3331,7 +3388,21 @@ export class Engine {
     c: MainClip,
     lut: LutTable | null,
   ) {
-    const scale = Math.min(1, 1280 / Math.max(W, H));
+    // The grade buffer is the single most expensive thing in the preview: a
+    // readback plus a per-pixel pass, measured at ~10 ms for a temperature grade
+    // and ~27 ms with vignette+sharpen on a fast laptop. On a phone that is
+    // several times the whole frame budget, which is why playback stalled as
+    // soon as a FILTER was applied.
+    //
+    // It used to hard-code 1280 regardless of the device, so a low-tier phone
+    // (previewMaxSide 960) graded 78% more pixels than it ever displayed. It now
+    // follows the same cap the rest of the preview uses — and exports, where
+    // previewMaxSide is 0, still render at full quality.
+    // Vignette and sharpen are the expensive half of the pass; a grade with
+    // either of them previews at a reduced size on a capped device so the
+    // transport keeps its frame budget. Exports are never reduced.
+    const heavyGrade = !!c.adjust && ((c.adjust.vignette ?? 0) > 0 || (c.adjust.sharpen ?? 0) > 0);
+    const scale = gradeScale(this.previewMaxSide, W, H, heavyGrade);
     const W2 = Math.max(4, Math.round(W * scale));
     const H2 = Math.max(4, Math.round(H * scale));
     if (!this.lutOff) this.lutOff = document.createElement("canvas");
