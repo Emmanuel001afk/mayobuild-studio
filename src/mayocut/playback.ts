@@ -58,3 +58,34 @@ export function shouldHardStop(states: VideoPlaybackState[]): boolean {
   // readyState alone, which is exactly the mistake that caused the original bug.
   return relevant.every((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm);
 }
+
+/**
+ * Which editor layout a viewport gets.
+ *
+ * The breakpoint used to live inline in the editor as
+ * `(max-width: 767px), (max-height: 500px)`. The width half is the phone case.
+ * The HEIGHT half was doing something else entirely: any desktop window shorter
+ * than 500 px — a small laptop window, a split screen, a browser with devtools
+ * docked — was switched into the phone layout, which drops the media and
+ * inspector panels and keeps only the preview, transport, timeline and bottom
+ * bar. That is a plausible route to the report "except the aspect your work
+ * disappears on laptop": the work is still there, but its panels are gone and
+ * the only thing left that looks like the project is the picture.
+ *
+ * A short window on a machine with a mouse and a keyboard is not a phone, so the
+ * height test now also requires a coarse pointer. Width alone still switches, so
+ * a genuinely narrow window behaves like a phone.
+ */
+export function isPhoneLayout(input: {
+  width: number;
+  height: number;
+  coarsePointer: boolean;
+}): boolean {
+  const { width, height, coarsePointer } = input;
+  if (!(width > 0)) return false;
+  if (width <= 767) return true;
+  return height <= 500 && coarsePointer;
+}
+
+/** Media query matching the same rule, for `matchMedia`. */
+export const PHONE_LAYOUT_QUERY = "(max-width: 767px), ((max-height: 500px) and (pointer: coarse))";

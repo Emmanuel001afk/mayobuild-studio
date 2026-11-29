@@ -3849,6 +3849,86 @@ await t('the renderer uses the tested overlay-curve helper', () => {
   assert.ok(/applyOverlayCurves\(c, anim, localT\)/.test(src),
     'the overlay loop must go through applyOverlayCurves, not a hand-rolled copy');
 });
+await t('the grade buffer follows the device cap and is never reduced for export', () => {
+  // The report: "video doesn't play" once a filter is applied. A pixel grade
+  // costs a full readback plus a per-pixel pass, and the buffer used to be
+  // hard-coded to 1280 no matter what device it was on — a low-tier phone
+  // (previewMaxSide 960) graded 78% more pixels than it ever displayed.
+  assert.equal(E.gradeScale(0, 1280, 720, false), 1, 'exports must never be reduced');
+  assert.equal(E.gradeScale(0, 1280, 720, true), 1, 'a heavy grade must still export at full quality');
+  // a low-tier device grades at its own cap, not at 1280
+  const light = E.gradeScale(960, 1280, 720, false);
+  assert.ok(light < 1, 'a capped device must reduce the grade buffer');
+  assert.ok(Math.abs(light * 1280 - 960) < 1, 'should land on the device cap, got ' + light * 1280);
+  // and a HEAVY grade is reduced further, because it costs more
+  const heavy = E.gradeScale(960, 1280, 720, true);
+  assert.ok(heavy < light, 'a heavy grade should reduce further than a light one');
+  assert.ok(Math.abs(heavy * 1280 - 576) < 2, 'heavy should be 0.6x the cap, got ' + heavy * 1280);
+  // never below something usable, and never above 1
+  for (const cap of [0, 320, 640, 960, 1280, 1920, 3840]) {
+    for (const hv of [true, false]) {
+      const k = E.gradeScale(cap, 1280, 720, hv);
+      assert.ok(Number.isFinite(k) && k > 0 && k <= 1, `gradeScale(${cap}, heavy=${hv}) = ${k}`);
+    }
+  }
+});
+await t('the renderer uses gradeScale, not a hard-coded 1280', () => {
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  const fn = src.slice(src.indexOf('private drawMainGrade'));
+  const body = fn.slice(0, fn.indexOf('this.gradePixels'));
+  assert.ok(/gradeScale\(this\.previewMaxSide/.test(body),
+    'drawMainGrade must size its buffer through gradeScale');
+  assert.ok(!/const scale = Math\.min\(1, 1280 \/ Math\.max\(W, H\)\);/.test(body),
+    'the hard-coded 1280 buffer is back');
+});
+await t('playing to the end rewinds deliberately instead of looking like drift', () => {
+  // The report: "it prepares the same video again even if it just finished
+  // playing". With loop on by default, reaching the end wraps to 0 while every
+  // element sits at its end — which is a full decode, and it was issued through
+  // the generic drift path, so the transport could not tell a wrap from a stall.
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  assert.ok(/private rewindElements\(\)/.test(src), 'there must be an explicit rewind');
+  // anchor on the play LOOP's wrap branch, not the identical test in play()
+  const at = src.indexOf('} else if (this.t >= dur) {');
+  assert.ok(at > 0, 'the end-of-timeline branch is gone');
+  const block = src.slice(at, at + 900);
+  assert.ok(/this\.rewindElements\(\)/.test(block), 'the loop-wrap branch must call rewindElements');
+  assert.ok(block.indexOf('rewindElements') < block.indexOf('syncElements'),
+    'rewind before syncing, or the sync sees elements still at their end');
+  // and the rewind must go through seekEl so the in-flight latch is set
+  const ri = src.indexOf('private rewindElements()');
+  assert.ok(ri > 0, 'rewindElements is gone');
+  const rwBody = src.slice(ri + 10);
+  const rwEnd = rwBody.indexOf('\n  private ');
+  assert.ok(rwEnd > 0, 'could not bound rewindElements');
+  const rwSrc = rwBody.slice(0, rwEnd);
+  assert.ok(/this\.seekEl\(rec, mediaId, 0\)/.test(rwSrc),
+    'rewind must use seekEl so the seek is tracked like every other seek');
+});
+await t('a short laptop window keeps the desktop layout, a phone does not', () => {
+  // The report: "except the aspect your work disappears on laptop". The mobile
+  // breakpoint used to fire on height alone, so any window under 500 px tall was
+  // switched to the phone layout — which drops the media and inspector panels.
+  const phone = { width: 390, height: 844, coarsePointer: true };
+  const shortLaptop = { width: 1440, height: 460, coarsePointer: false };
+  const narrowDesktop = { width: 700, height: 900, coarsePointer: false };
+  const landscapePhone = { width: 844, height: 390, coarsePointer: true };
+  assert.equal(PB.isPhoneLayout(phone), true, 'a phone is a phone');
+  assert.equal(PB.isPhoneLayout(narrowDesktop), true, 'a narrow window still behaves like a phone');
+  assert.equal(PB.isPhoneLayout(shortLaptop), false,
+    'a SHORT desktop window must keep its panels — this is the disappearance bug');
+  assert.equal(PB.isPhoneLayout(landscapePhone), true, 'a landscape phone must still use the phone layout');
+  // and the query the browser actually matches must express the same rule
+  assert.ok(/pointer: coarse/.test(PB.PHONE_LAYOUT_QUERY),
+    'the height test must be gated on a coarse pointer');
+  assert.ok(/max-width: 767px/.test(PB.PHONE_LAYOUT_QUERY), 'width alone must still switch');
+});
+await t('the editor uses the shared layout rule, not its own breakpoint', () => {
+  const src = readFileSync('src/mayocut/components/Editor.tsx', 'utf8');
+  assert.ok(/PHONE_LAYOUT_QUERY/.test(src), 'the editor must use the shared query');
+  assert.ok(!/\(max-height: 500px\)"\)/.test(src),
+    'an inline height-only breakpoint is back in the editor');
+});
 console.log('ripple.ts — deleting without desyncing the timeline');
 const mkTracks = () => [
   { id: 't_text', name: 'Text', clips: [{ id: 'cap', kind: 'text', start: 7, duration: 2 }] },
