@@ -554,3 +554,93 @@ test(
     }
   },
 );
+
+test(
+  "native export plays a reversed clip BACKWARDS, with sound",
+  { skip: !ffmpeg || !ffprobe, timeout: 120000 },
+  async () => {
+    // The old behaviour was the opposite of this test: validateProject REJECTED
+    // `reverse` outright, so a desktop user with one reversed clip was sent to
+    // the slower web exporter. FFmpeg can genuinely play backwards, so the
+    // desktop build should render it natively.
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mayocut-reverse-test-"));
+    const src = path.join(dir, "tone.mp4");
+    const rev = path.join(dir, "rev.mp4");
+    const fwd = path.join(dir, "fwd.mp4");
+    // Spectral centroid of a short window, via ffmpeg's showspectrum-free route:
+    // count zero crossings, which is enough to tell rising from falling.
+    const pitchAt = (file, at) => {
+      const raw = execFileSync(ffmpeg, [
+        "-hide_banner", "-loglevel", "error",
+        "-ss", String(at), "-t", "0.4", "-i", file,
+        "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
+      ], { maxBuffer: 1e8 });
+      const n = Math.min(8192, Math.floor(raw.length / 4));
+      const buf = new Float32Array(raw.buffer, raw.byteOffset, n);
+      let crossings = 0;
+      for (let i = 1; i < n; i++) if (buf[i - 1] < 0 !== buf[i] < 0) crossings++;
+      return crossings / (2 * 0.4);
+    };
+    try {
+      // RED for the first second, then BLUE — so the picture's direction is
+      // measurable — with a tone that RISES from ~300 Hz to ~900 Hz over two
+      // seconds. Neither alone is enough: audio proves the sound reversed, and
+      // the colour proves the PICTURE reversed. Mutating either one is caught.
+      execFileSync(ffmpeg, [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=1",
+        "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*(300+300*t)*t):s=48000:d=2",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map", "[v]", "-map", "2:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", src,
+      ]);
+      // dominant channel of one frame, as "r" or "b"
+      const colourAt = (file, at) => {
+        const raw = execFileSync(ffmpeg, [
+          "-hide_banner", "-loglevel", "error",
+          "-ss", String(at), "-i", file, "-frames:v", "1",
+          "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ], { maxBuffer: 1e8 });
+        // sample the middle pixel
+        const i = Math.floor(raw.length / 2 / 3) * 3;
+        return raw[i] > raw[i + 2] ? "r" : "b";
+      };
+      const data = await fs.readFile(src);
+      const render = async (reverse, destination) =>
+        native.render({
+          project: { main: [{ ...clip("red", 0, 2), reverse }], tracks: [{ clips: [] }, { clips: [] }] },
+          options: { width: 160, height: 90, fps: 30, kbps: 1000 },
+          sources: [{ id: "red", data }],
+          destination,
+          ffmpeg,
+          ffprobe,
+        });
+      // must NOT be rejected any more
+      await render(false, fwd);
+      await render(true, rev);
+
+      const fwdStart = pitchAt(fwd, 0.1), fwdEnd = pitchAt(fwd, 1.4);
+      const revStart = pitchAt(rev, 0.1), revEnd = pitchAt(rev, 1.4);
+      assert.ok(fwdEnd > fwdStart * 1.3, `forward tone should RISE: ${fwdStart} -> ${fwdEnd}`);
+      assert.ok(
+        revEnd < revStart * 0.8,
+        `reversed tone should FALL: ${revStart} -> ${revEnd}`,
+      );
+      // The PICTURE must reverse too, not just the sound.
+      assert.equal(colourAt(fwd, 0.1), "r", "forward export starts red");
+      assert.equal(colourAt(fwd, 1.5), "b", "forward export ends blue");
+      assert.equal(colourAt(rev, 0.1), "b", "reversed export must START on the blue half");
+      assert.equal(colourAt(rev, 1.5), "r", "reversed export must END on the red half");
+      // and it must still have an audio stream at all — the point of the work
+      const meta = JSON.parse(
+        execFileSync(ffprobe, [
+          "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", rev,
+        ], { encoding: "utf8" }),
+      );
+      assert.ok(meta.streams.some((x) => x.codec_type === "audio"), "reversed export must carry audio");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  },
+);

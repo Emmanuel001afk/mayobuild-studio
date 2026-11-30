@@ -35,7 +35,6 @@ function validateProject(project) {
       c.speed !== 1 ||
       c.rampTo != null ||
       c.curve?.length ||
-      c.reverse ||
       c.freeze ||
       (c.transitionIn && c.transitionIn !== "none") ||
       c.lut ||
@@ -332,14 +331,25 @@ async function render({
     project.main.forEach((c, index) => {
       const len = c.out - c.in;
       const { width, height } = options;
+      // `reverse` is honoured here, not rejected. FFmpeg can genuinely play a
+      // file backwards — the thing a browser cannot do — so the desktop build
+      // renders a reversed clip WITH its sound, and the result is a normal
+      // forward-playing video. `areverse` runs on the audio before the trim so
+      // the sound lines up with the flipped picture.
+      const vid = c.reverse
+        ? `trim=start=${c.in}:end=${c.out},setpts=PTS-STARTPTS,reverse`
+        : `trim=start=${c.in}:end=${c.out},setpts=PTS-STARTPTS`;
       filters.push(
-        `[${index}:v:0]trim=start=${c.in}:end=${c.out},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,format=yuv420p[v${index}]`,
+        `[${index}:v:0]${vid},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,format=yuv420p[v${index}]`,
       );
       const source = probes.get(c.mediaId);
       const hasAudioAtCut = !Number.isFinite(source.audioDuration) || c.in < source.audioDuration;
       if (source.audio && hasAudioAtCut && !c.muted && c.volume > 0 && !muteMain) {
+        const aud = c.reverse
+          ? `atrim=start=${c.in}:end=${c.out},asetpts=PTS-STARTPTS,areverse`
+          : `atrim=start=${c.in}:end=${c.out},asetpts=PTS-${c.in}/TB`;
         filters.push(
-          `[${index}:a:0]atrim=start=${c.in}:end=${c.out},asetpts=PTS-${c.in}/TB,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${c.volume},apad,atrim=duration=${len}[a${index}]`,
+          `[${index}:a:0]${aud},aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${c.volume},apad,atrim=duration=${len}[a${index}]`,
         );
       } else {
         filters.push(

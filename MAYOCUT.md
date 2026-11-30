@@ -1211,6 +1211,56 @@ first suspicion was the engine. It was not: the *harness* imports the pre-built
 written down here; the overlay test now uses an asymmetric source and asserts the
 halves actually swap.
 
+### Reversed clips that keep their sound, on the phone too (Stage 13)
+
+The previous stage ended by admitting two limits: a reversed clip is silent, and
+overlays cannot be reversed at all. The answer was "browsers can't play a video
+backwards", which is true — but this ships as an **APK and an EXE**, so a browser
+limitation is only the end of the conversation if no other route exists. There
+was one, and it needed no native code.
+
+**The trick.** A reversed clip needs the source read backwards. An `AudioBuffer`
+is just samples in memory, so reverse the SAMPLES once and play the result
+forwards. Same engine, same sample rate, no seeking, and it behaves identically
+in Android WebView, iOS Safari, Electron and a desktop browser. `reverse-audio.ts`
+holds the part that can be wrong without a speaker: which slice of the source to
+flip, and how to flip it. The engine's offline mixer schedules the result, so the
+MP4, the WebM and the WAV export all get it from one place.
+
+**Measured, not asserted.** The desktop exporter's new test encodes a clip that is
+red for its first second and blue for its second, with a tone rising 300→900 Hz,
+then exports it twice:
+
+| | picture starts | picture ends | pitch starts | pitch ends |
+|---|---|---|---|---|
+| forward | red | blue | ~175 Hz | ~509 Hz |
+| reversed | **blue** | **red** | **~591 Hz** | **~259 Hz** |
+
+Both the picture and the sound run backwards. Dropping `reverse` from the video
+chain, or `areverse` from the audio chain, each makes the test fail.
+
+**The desktop exporter no longer refuses.** `validateProject` used to throw on
+`c.reverse`, so a desktop user with one reversed clip was pushed to the slower web
+exporter. FFmpeg genuinely can play a file backwards, so the Electron path now
+uses `reverse` (video) and `areverse` (audio) and renders it natively.
+
+**Overlays can be reversed too.** `OverlayClip` gained a `reverse` field, the
+inspector offers it for video overlays, the resolver mirrors the source position
+(`overlaySourceTime`), the renderer frame-steps the picture like the main track,
+and the mixer reads mirrored samples for its sound.
+
+**What is still not possible.** A reversed clip is silent **on a speed ramp or a
+speed curve**. Constant speed is fine — the reversed buffer is simply played at
+that rate — but a *changing* rate would need the samples resampled along the
+curve, and getting that wrong drifts the sound away from the picture. Silence is
+the honest failure. The inspector label says so; it used to claim the audio was
+always muted, which is no longer true.
+
+**And a CI gap this exposed.** `tests/native-export.test.cjs` had never run in
+CI. The one exporter that can render backwards audio was untested in the pipeline,
+so its absence would only ever have been found by a user. It now runs on every
+push that touches it, against a pinned real ffmpeg.
+
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert

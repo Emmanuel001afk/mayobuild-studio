@@ -8,6 +8,8 @@
 #   3. smoke-shell — the bundle actually boots and renders "/" and "/mayocut".
 #   4. smoke-editor — the EDITOR route mounts with a seeded project and every
 #      new surface (beats, freeze, transitions, ducking, aspect picker).
+#   5. native-export — the Electron exporter against REAL ffmpeg: cuts, gain
+#      and reversed audio, checked by measuring the decoded samples.
 #
 # A green build alone is not proof the app works; these steps assert it renders.
 name: audit
@@ -19,12 +21,16 @@ on:
       - "src/mayocut/**"
       - "scripts/smoke-*.mjs"
       - "scripts/pixel-render.mjs"
+      - "desktop/native-export.cjs"
+      - "tests/native-export.test.cjs"
       - ".diag/**"
       - ".github/workflows/audit.yml"
   pull_request:
     paths:
       - "src/mayocut/**"
       - ".diag/**"
+      - "desktop/native-export.cjs"
+      - "tests/native-export.test.cjs"
   workflow_dispatch:
 
 permissions:
@@ -66,6 +72,17 @@ jobs:
         run: |
           npm install --no-save --ignore-scripts @napi-rs/canvas
           node scripts/pixel-render.mjs
+
+      # The native (Electron/desktop) exporter is the one place that can render a
+      # reversed clip with real backwards audio, because it has ffmpeg. Nothing
+      # exercised it in CI before, so a regression there would only be found by a
+      # user. It runs with the same pinned tools the desktop build stages.
+      - name: Native export (real ffmpeg — cuts, gain, reversed audio)
+        run: |
+          npm install --no-save --ignore-scripts @ffmpeg-installer/linux-x64 @ffprobe-installer/linux-x64
+          MAYOCUT_TEST_FFMPEG="$PWD/node_modules/@ffmpeg-installer/linux-x64/ffmpeg" \
+          MAYOCUT_TEST_FFPROBE="$PWD/node_modules/@ffprobe-installer/linux-x64/ffprobe" \
+            node --test tests/native-export.test.cjs tests/media-tool-paths.test.cjs
 
       - name: Build offline shell bundle
         run: npm run build:shell

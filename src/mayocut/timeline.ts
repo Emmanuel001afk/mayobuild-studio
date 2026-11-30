@@ -67,6 +67,37 @@ export function makeRenderPlan(project: Project): RenderPlanV1 {
 }
 
 /** Evaluate one instant. A negative or non-finite time is not a valid instant. */
+/**
+ * Which point of the source an overlay shows at `localTime` seconds into it.
+ *
+ * Overlays can now be reversed, so this is no longer `offset + t * speed`. A
+ * reversed overlay starts at the END of its own run of source and walks back.
+ * `loop` still wins: a looping overlay wraps within its source length, reversed
+ * or not, because that is what "loop" promises.
+ */
+export function overlaySourceTime(
+  clip: {
+    kind?: string;
+    sourceOffset?: number;
+    speed?: number;
+    reverse?: boolean;
+    duration?: number;
+    loop?: boolean;
+  },
+  localTime: number,
+): number {
+  const speed = clip.kind === "video" ? (clip.speed ?? 1) : 1;
+  const offset = clip.sourceOffset ?? 0;
+  const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+  const t = Number.isFinite(localTime) ? Math.max(0, localTime) : 0;
+  const forward = t * safeSpeed;
+  if (!clip.reverse) return offset + forward;
+  // Reverse: the clip consumes the same span of source, read from its far end.
+  const span = Math.max(0, (clip.duration ?? 0) * safeSpeed);
+  const back = span - forward;
+  return offset + Math.max(0, back);
+}
+
 export function sampleTimeline(project: Project, time: number): TimelineSample {
   // This throw is correct — a renderer must not be handed an instant that does
   // not exist. What was wrong was the consequence: one non-finite playhead
@@ -114,8 +145,7 @@ export function sampleTimeline(project: Project, time: number): TimelineSample {
         trackId: track.id,
         clip,
         localTime,
-        sourceTime:
-          (clip.sourceOffset ?? 0) + localTime * (clip.kind === "video" ? (clip.speed ?? 1) : 1),
+        sourceTime: overlaySourceTime(clip, localTime),
       });
     }
   }
