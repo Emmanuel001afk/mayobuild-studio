@@ -38,6 +38,8 @@ const MODULES = [
   "loudness",
   "easings",
   "property-curves",
+  "reverse-audio",
+  "timeline",
 ];
 
 for (const name of MODULES) {

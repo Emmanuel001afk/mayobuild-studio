@@ -32,6 +32,8 @@ const SCO = await import('./b-scopes.mjs');
 const LDN = await import('./b-loudness.mjs');
 const ES = await import('./b-easings.mjs');
 const PC = await import('./b-property-curves.mjs');
+const RA = await import('./b-reverse-audio.mjs');
+const TL = await import('./b-timeline.mjs');
 console.log('types.ts');
 await t('emptyTracks creates the fixed track set, including Adjustment', () => {
   const tr = T.emptyTracks();
@@ -3929,6 +3931,94 @@ await t('the editor uses the shared layout rule, not its own breakpoint', () => 
   assert.ok(!/\(max-height: 500px\)"\)/.test(src),
     'an inline height-only breakpoint is back in the editor');
 });
+await t('reversed audio is real audio: the samples play backwards, not muted', () => {
+  // The old behaviour was silence. A reversed clip must carry sound on a PHONE
+  // too, where there is no ffmpeg, so the trick is to reverse the samples in
+  // memory and play that buffer forwards. This asserts the samples themselves.
+  const sr = 8; // tiny rate: one sample per 1/8 s keeps the numbers readable
+  const src = [new Float32Array([0, 1, 2, 3, 4, 5, 6, 7])];
+  const win = { start: 0, end: 1 }; // 8 samples
+  const out = RA.reverseChannels(src, sr, win)[0];
+  assert.equal(out.length, 8, 'the whole window is reversed');
+  assert.deepEqual([...out], [7, 6, 5, 4, 3, 2, 1, 0], 'samples must be mirrored exactly');
+  // reversing twice is the identity — a cheap proof it is a true reversal
+  const twice = RA.reverseChannels([out], sr, win)[0];
+  assert.deepEqual([...twice], [...src[0]], 'reversing twice returns the original');
+});
+
+await t('only the clip window is reversed, and it lands where the clip starts', () => {
+  // Reversing a 2-second clip out of a 10-minute file must not copy the file.
+  const sr = 8;
+  const src = [new Float32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])];
+  const win = RA.reverseWindow({ sourceDuration: 10 / 8, inPoint: 2 / 8, outPoint: 6 / 8 });
+  assert.ok(win, 'a valid trim must produce a window');
+  assert.equal(win.start, 2 / 8);
+  assert.equal(win.end, 6 / 8);
+  const out = RA.reverseChannels(src, sr, win)[0];
+  assert.deepEqual([...out], [5, 4, 3, 2], 'only samples 2..5, mirrored');
+  // a clip that starts at its out-point reads from the very start of the buffer
+  assert.equal(RA.reverseReadOffset(win, 6 / 8), 0);
+  assert.equal(RA.reverseReadOffset(win, 4 / 8), 2 / 8, 'a shortened clip reads further in');
+});
+
+await t('a reversed clip refuses to fake a speed ramp instead of drifting', () => {
+  // Constant speed is fine (play the reversed buffer at that rate). A changing
+  // rate would need the samples resampled along the curve; getting it wrong
+  // drifts the sound away from the picture, so the mixer stays silent instead.
+  assert.equal(RA.reverseAudioPlayable({ reverse: false }), true);
+  assert.equal(RA.reverseAudioPlayable({ reverse: true, speed: 1 }), true);
+  assert.equal(RA.reverseAudioPlayable({ reverse: true, speed: 2 }), true);
+  assert.equal(RA.reverseAudioPlayable({ reverse: true, rampTo: 2 }), false, 'a ramp cannot be reversed');
+  assert.equal(
+    RA.reverseAudioPlayable({ reverse: true, curve: [{ t: 0, v: 1 }, { t: 1, v: 2 }] }),
+    false,
+    'a speed curve cannot be reversed',
+  );
+  // nonsense in, refusal out — never a NaN rate that silently freezes audio
+  assert.equal(RA.reverseAudioPlayable({ reverse: true, speed: 0 }), false);
+  assert.equal(RA.reverseAudioPlayable({ reverse: true, speed: Number.NaN }), false);
+});
+
+await t('a trim past the end of the audio is clamped, not scheduled empty', () => {
+  // Scheduling a zero-length buffer throws in some engines and does nothing in
+  // others; both are worse than knowing the answer up front.
+  assert.equal(RA.reverseWindow({ sourceDuration: 4, inPoint: 5, outPoint: 6 }), null);
+  assert.equal(RA.reverseWindow({ sourceDuration: 4, inPoint: 1, outPoint: 1 }), null);
+  assert.equal(RA.reverseWindow({ sourceDuration: 0, inPoint: 0, outPoint: 1 }), null);
+  const clamped = RA.reverseWindow({ sourceDuration: 4, inPoint: 3, outPoint: 9 });
+  assert.ok(clamped, 'a trim running past the audio still yields a window');
+  assert.equal(clamped.end, 4, 'clamped to the decoded audio');
+  assert.equal(clamped.seconds, 1);
+});
+
+await t('the offline mixer no longer skips reversed clips', () => {
+  // The engine change is behavioural: `scheduleOfflineAudio` used to `continue`
+  // past any reversed clip, which is exactly why they were silent.
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  const at = src.indexOf('if (s.clip.freeze || s.clip.muted || !reverseAudioPlayable(s.clip))');
+  assert.ok(at > 0, 'the reversed clip is being skipped again');
+  assert.ok(
+    !src.includes('if (s.clip.freeze || s.clip.reverse || s.clip.muted) continue;'),
+    'the old silent-reverse skip is back',
+  );
+  assert.ok(/this\.reverseBuffer\(off, source, s\.clip\.mediaId/.test(src),
+    'the mixer must build a reversed buffer for reversed clips');
+});
+
+await t('overlays can be reversed, and their sound is mirrored too', () => {
+  // Overlays had no reverse field at all, so the inspector could not offer it.
+  const clip = { kind: "video", sourceOffset: 2, speed: 1, duration: 4, reverse: true };
+  // forward: starts at the offset, ends 4s later
+  assert.equal(TL.overlaySourceTime({ ...clip, reverse: false }, 0), 2);
+  assert.equal(TL.overlaySourceTime({ ...clip, reverse: false }, 4), 6);
+  // reversed: starts at the far END of the same run of source and walks back
+  assert.equal(TL.overlaySourceTime(clip, 0), 6, 'a reversed overlay starts at its end');
+  assert.equal(TL.overlaySourceTime(clip, 2), 4, 'halfway through is the middle frame');
+  assert.equal(TL.overlaySourceTime(clip, 4), 2, 'and it ends at its offset');
+  // speed still scales the span for a video overlay
+  assert.equal(TL.overlaySourceTime({ ...clip, speed: 2 }, 0), 10);
+});
+
 console.log('ripple.ts — deleting without desyncing the timeline');
 const mkTracks = () => [
   { id: 't_text', name: 'Text', clips: [{ id: 'cap', kind: 'text', start: 7, duration: 2 }] },

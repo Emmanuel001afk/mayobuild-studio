@@ -5173,6 +5173,51 @@ function resolveLookId(id) {
 }
 var LOOK_BY_ID = new Map(LOOKS.map((l) => [l.id, l]));
 
+// src/mayocut/reverse-audio.ts
+function reverseSpanOk(span) {
+  const { sourceDuration, inPoint, outPoint } = span;
+  if (!Number.isFinite(sourceDuration) || sourceDuration <= 0) return false;
+  if (!Number.isFinite(inPoint) || !Number.isFinite(outPoint)) return false;
+  if (outPoint <= inPoint) return false;
+  return inPoint >= 0;
+}
+function reverseWindow(span) {
+  if (!reverseSpanOk(span)) return null;
+  const start = Math.max(0, span.inPoint);
+  const end = Math.min(span.sourceDuration, span.outPoint);
+  const seconds = end - start;
+  if (seconds <= 1 / 1e3) return null;
+  return { start, end, seconds };
+}
+function reverseChannels(channels, sampleRate, window2) {
+  if (!Array.isArray(channels) || channels.length === 0) return [];
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return [];
+  const first = Math.max(0, Math.floor(window2.start * sampleRate));
+  const last2 = Math.floor(window2.end * sampleRate);
+  const count = last2 - first;
+  if (count <= 0) return channels.map(() => new Float32Array(0));
+  return channels.map((src) => {
+    const out = new Float32Array(count);
+    const limit = Math.min(src.length, last2);
+    for (let i = 0; i < count; i++) {
+      const from = last2 - 1 - i;
+      out[i] = from >= first && from < limit ? src[from] : 0;
+    }
+    return out;
+  });
+}
+function reverseReadOffset(window2, outPoint) {
+  const offset = window2.end - outPoint;
+  return Number.isFinite(offset) ? Math.max(0, offset) : 0;
+}
+function reverseAudioPlayable(clip) {
+  if (!clip.reverse) return true;
+  if (clip.rampTo != null) return false;
+  if (Array.isArray(clip.curve) && clip.curve.length > 1) return false;
+  const speed = clip.speed ?? 1;
+  return Number.isFinite(speed) && speed > 0;
+}
+
 // src/mayocut/geometry.ts
 var MAX_ZOOM = 8;
 function clampGeometry(g) {
@@ -5710,6 +5755,17 @@ function applyLut(table, px) {
 }
 
 // src/mayocut/timeline.ts
+function overlaySourceTime(clip, localTime) {
+  const speed = clip.kind === "video" ? clip.speed ?? 1 : 1;
+  const offset = clip.sourceOffset ?? 0;
+  const safeSpeed2 = Number.isFinite(speed) && speed > 0 ? speed : 1;
+  const t = Number.isFinite(localTime) ? Math.max(0, localTime) : 0;
+  const forward = t * safeSpeed2;
+  if (!clip.reverse) return offset + forward;
+  const span = Math.max(0, (clip.duration ?? 0) * safeSpeed2);
+  const back = span - forward;
+  return offset + Math.max(0, back);
+}
 function sampleTimeline(project, time) {
   if (!Number.isFinite(time) || time < 0) {
     throw new RangeError(
@@ -5746,7 +5802,7 @@ function sampleTimeline(project, time) {
         trackId: track.id,
         clip,
         localTime,
-        sourceTime: (clip.sourceOffset ?? 0) + localTime * (clip.kind === "video" ? clip.speed ?? 1 : 1)
+        sourceTime: overlaySourceTime(clip, localTime)
       });
     }
   }
@@ -7230,7 +7286,10 @@ var Engine = class {
   /**
    * Glue media elements to the timeline clock.
    * Reverse clips: the element is held paused and re-seeked to the mirrored
-   * source position every frame (its audio is muted by the timeline gain).
+   * source position every frame. The PICTURE is frame-stepped because an
+   * element cannot run backwards, but the SOUND is real: the offline mixers
+   * read a reversed copy of the samples (see reverse-audio.ts), so a reversed
+   * clip has audio on every target — phone included — rather than silence.
    */
   /**
    * Rewind every media element to the start of what it should be showing.
@@ -7345,7 +7404,11 @@ var Engine = class {
               this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
-            if (this.playing && el.paused) void el.play().catch(() => void 0);
+            if (c.reverse) {
+              if (!el.paused) el.pause();
+            } else if (this.playing && el.paused) {
+              void el.play().catch(() => void 0);
+            }
           }
         }
       }
@@ -10534,6 +10597,38 @@ var Engine = class {
    * Fades are written with short ramps rather than steps so transitions do not
    * click.
    */
+  /** Reversed sample buffers, so a timeline of reversed clips copies each source once. */
+  reverseCache = /* @__PURE__ */ new Map();
+  /**
+   * Build the reversed version of a source, once per (media, window).
+   *
+   * The alternative — seeking a <video> backwards every frame — is what made
+   * reversed clips silent. Here the samples are flipped in memory and handed to
+   * the audio engine as an ordinary buffer, so playback is forward and native on
+   * every target: Android WebView, iOS Safari, Electron, desktop browsers.
+   *
+   * Returns null when there is nothing usable to reverse, and the caller
+   * schedules silence for that clip rather than failing the whole export.
+   */
+  reverseBuffer(off, buf, mediaId, clip) {
+    const win = reverseWindow({
+      sourceDuration: buf.duration,
+      inPoint: clip.in,
+      outPoint: clip.out
+    });
+    if (!win) return null;
+    const key = `${mediaId}:${win.start.toFixed(3)}:${win.end.toFixed(3)}`;
+    const cached = this.reverseCache.get(key);
+    if (cached) return cached;
+    const channels = [];
+    for (let i = 0; i < buf.numberOfChannels; i++) channels.push(buf.getChannelData(i));
+    const reversed = reverseChannels(channels, buf.sampleRate, win);
+    if (!reversed.length || reversed[0].length === 0) return null;
+    const out = off.createBuffer(reversed.length, reversed[0].length, buf.sampleRate);
+    for (let i = 0; i < reversed.length; i++) out.copyToChannel(reversed[i], i);
+    this.reverseCache.set(key, out);
+    return out;
+  }
   async scheduleOfflineAudio(off, dest, bufs, opts = {}) {
     const spans = mainSpans(this.project);
     const from = Math.max(0, opts.from ?? 0);
@@ -10573,22 +10668,40 @@ var Engine = class {
     };
     if (!hasSolo) {
       for (const s of spans) {
-        if (s.clip.freeze || s.clip.reverse || s.clip.muted) continue;
+        if (s.clip.freeze || s.clip.muted || !reverseAudioPlayable(s.clip)) continue;
         if (s.end <= from || s.start >= to) continue;
-        const buf = bufs.get(s.clip.mediaId);
-        if (!buf) continue;
+        const source = bufs.get(s.clip.mediaId);
+        if (!source) continue;
         const idx = spans.indexOf(s);
         const nextSpan = idx + 1 < spans.length ? spans[idx + 1] : null;
         const clipDur = Math.max(0.01, s.end - s.start);
         const mainFx = s.clip.audioFx ?? "none";
+        let buf = source;
+        let srcOffset = s.clip.in;
+        let bufAudioFx = mainFx;
+        let rate = s.clip.speed;
+        if (s.clip.reverse) {
+          const reversed = this.reverseBuffer(off, source, s.clip.mediaId, s.clip);
+          if (!reversed) continue;
+          const win = reverseWindow({
+            sourceDuration: source.duration,
+            inPoint: s.clip.in,
+            outPoint: s.clip.out
+          });
+          buf = reversed;
+          srcOffset = reverseReadOffset(win, s.clip.out);
+          bufAudioFx = "none";
+          rate = s.clip.speed;
+        }
+        const fxRate = audioFxRecipe(bufAudioFx).rate;
         rampedSource(
           buf,
           Math.max(from, s.start),
-          s.clip.in,
+          srcOffset,
           clipDur,
-          s.clip.speed * audioFxRecipe(mainFx).rate,
+          rate * fxRate,
           (dt) => mainClipGain(s.clip, s, nextSpan, s.start + dt, idx > 0) * this.duckFactor(s.start + dt),
-          mainFx
+          bufAudioFx
         );
       }
     }
@@ -10603,8 +10716,32 @@ var Engine = class {
         const start = Math.max(0, c.start);
         const end = start + Math.max(0, c.duration);
         if (end <= from || start >= to) continue;
-        const buf = bufs.get(c.mediaId);
-        if (!buf) continue;
+        const source = bufs.get(c.mediaId);
+        if (!source) continue;
+        let buf = source;
+        let srcStart = 0;
+        let revWindow = null;
+        if (c.reverse) {
+          revWindow = reverseWindow({
+            sourceDuration: source.duration,
+            inPoint: 0,
+            outPoint: start + Math.max(0, c.duration)
+          });
+          if (!revWindow) continue;
+          const key = `${c.mediaId}:rev:${revWindow.start.toFixed(3)}:${revWindow.end.toFixed(3)}`;
+          let cached = this.reverseCache.get(key);
+          if (!cached) {
+            const chans = [];
+            for (let i = 0; i < source.numberOfChannels; i++) chans.push(source.getChannelData(i));
+            const flipped = reverseChannels(chans, source.sampleRate, revWindow);
+            if (!flipped.length || !flipped[0].length) continue;
+            cached = off.createBuffer(flipped.length, flipped[0].length, source.sampleRate);
+            for (let i = 0; i < flipped.length; i++) cached.copyToChannel(flipped[i], i);
+            this.reverseCache.set(key, cached);
+          }
+          buf = cached;
+          srcStart = Math.max(0, revWindow.end - (start + Math.max(0, c.duration)));
+        }
         const vol = Math.max(0, Math.min(1, c.volume ?? 1));
         const fadeIn = Math.max(0, c.fadeIn ?? 0.15);
         const fadeOut = Math.max(0, c.fadeOut ?? 0.15);
@@ -10613,7 +10750,7 @@ var Engine = class {
         rampedSource(
           buf,
           Math.max(from, start),
-          0,
+          srcStart,
           end - start,
           fxRate,
           (dt) => {
@@ -10733,6 +10870,7 @@ var Engine = class {
     }
     this.els.clear();
     this.chromaCache.clear();
+    this.reverseCache.clear();
     this.keyColorCache.clear();
     try {
       void this.audioCtx?.close();

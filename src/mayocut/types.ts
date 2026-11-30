@@ -394,7 +394,7 @@ export interface MainClip {
   rampTo?: number; // optional: linearly ramp speed → rampTo across the clip (speed ramp)
   /** drawable multi-point speed curve; overrides `speed` / `rampTo` when ≥2 points */
   curve?: SpeedPoint[];
-  reverse: boolean; // play the source segment backwards (audio muted)
+  reverse: boolean; // play the source segment backwards, sound included
   /** frozen frame: the source position is fixed at `in` and the clip holds it */
   freeze?: boolean;
   filter: string; // preset id
@@ -877,6 +877,8 @@ export interface OverlayClip {
   fit?: FrameFit;
   /** video-overlay playback speed */
   speed?: number;
+  /** play the overlay's footage and sound backwards */
+  reverse?: boolean;
   /** loop the sticker's footage when the clip is longer than the source */
   loop?: boolean;
   /** duck other audio while this clip plays (music bed under a voiceover) */

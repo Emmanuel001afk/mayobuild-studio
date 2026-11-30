@@ -38,6 +38,12 @@ import { easeValue, type EaseId, type Bezier4 } from "./easings";
 import { applyOverlayCurves, propValueAt, tracksActive } from "./property-curves";
 import type { CurvePoint } from "./curves";
 import { LOOK_BY_ID, LOOKS, resolveLookId, type LookFinish } from "./looks";
+import {
+  reverseAudioPlayable,
+  reverseChannels,
+  reverseReadOffset,
+  reverseWindow,
+} from "./reverse-audio";
 import { clampGeometry, coverSourceRect, isDefaultGeometry, type FrameGeometry } from "./geometry";
 import { planSteppedExport, recordThroughput, type ExportPlan } from "./export-plan";
 import { audioFxRecipe, buildAudioFx, makeImpulse, type AudioFxId } from "./audio-fx";
@@ -1803,7 +1809,10 @@ export class Engine {
   /**
    * Glue media elements to the timeline clock.
    * Reverse clips: the element is held paused and re-seeked to the mirrored
-   * source position every frame (its audio is muted by the timeline gain).
+   * source position every frame. The PICTURE is frame-stepped because an
+   * element cannot run backwards, but the SOUND is real: the offline mixers
+   * read a reversed copy of the samples (see reverse-audio.ts), so a reversed
+   * clip has audio on every target — phone included — rather than silence.
    */
   /**
    * Rewind every media element to the start of what it should be showing.
@@ -1937,12 +1946,21 @@ export class Engine {
               const md = this.media.get(c.mediaId)?.duration ?? 0;
               if (md > 0.05) local %= md;
             }
+            // A reversed overlay is frame-stepped: the element cannot run
+            // backwards, so it is held still and re-seeked to the mirrored
+            // source position every frame — the same technique the main track
+            // uses. `local` comes from overlaySourceTime(), which already
+            // mirrors it, so nothing else here changes.
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
             if (Math.abs(el.currentTime - local) > tol)
               this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
-            if (this.playing && el.paused) void el.play().catch(() => undefined);
+            if (c.reverse) {
+              if (!el.paused) el.pause();
+            } else if (this.playing && el.paused) {
+              void el.play().catch(() => undefined);
+            }
           }
         }
       }
@@ -5742,6 +5760,45 @@ export class Engine {
    * Fades are written with short ramps rather than steps so transitions do not
    * click.
    */
+  /** Reversed sample buffers, so a timeline of reversed clips copies each source once. */
+  private reverseCache = new Map<string, AudioBuffer>();
+
+  /**
+   * Build the reversed version of a source, once per (media, window).
+   *
+   * The alternative — seeking a <video> backwards every frame — is what made
+   * reversed clips silent. Here the samples are flipped in memory and handed to
+   * the audio engine as an ordinary buffer, so playback is forward and native on
+   * every target: Android WebView, iOS Safari, Electron, desktop browsers.
+   *
+   * Returns null when there is nothing usable to reverse, and the caller
+   * schedules silence for that clip rather than failing the whole export.
+   */
+  private reverseBuffer(
+    off: BaseAudioContext,
+    buf: AudioBuffer,
+    mediaId: string,
+    clip: { in: number; out: number; speed: number },
+  ): AudioBuffer | null {
+    const win = reverseWindow({
+      sourceDuration: buf.duration,
+      inPoint: clip.in,
+      outPoint: clip.out,
+    });
+    if (!win) return null;
+    const key = `${mediaId}:${win.start.toFixed(3)}:${win.end.toFixed(3)}`;
+    const cached = this.reverseCache.get(key);
+    if (cached) return cached;
+    const channels: Float32Array[] = [];
+    for (let i = 0; i < buf.numberOfChannels; i++) channels.push(buf.getChannelData(i));
+    const reversed = reverseChannels(channels, buf.sampleRate, win);
+    if (!reversed.length || reversed[0].length === 0) return null;
+    const out = off.createBuffer(reversed.length, reversed[0].length, buf.sampleRate);
+    for (let i = 0; i < reversed.length; i++) out.copyToChannel(reversed[i], i);
+    this.reverseCache.set(key, out);
+    return out;
+  }
+
   async scheduleOfflineAudio(
     off: BaseAudioContext,
     dest: AudioNode,
@@ -5804,26 +5861,54 @@ export class Engine {
     // --- main track ---
     if (!hasSolo) {
       for (const s of spans) {
-        if (s.clip.freeze || s.clip.reverse || s.clip.muted) continue;
+        // A reversed clip is no longer skipped here. Its sound is real: the
+        // samples are reversed up front (see reverse-audio.ts) and played
+        // forwards, which works on every target including a phone, where there
+        // is no ffmpeg to do it afterwards.
+        if (s.clip.freeze || s.clip.muted || !reverseAudioPlayable(s.clip)) continue;
         if (s.end <= from || s.start >= to) continue;
-        const buf = bufs.get(s.clip.mediaId);
-        if (!buf) continue;
+        const source = bufs.get(s.clip.mediaId);
+        if (!source) continue;
         const idx = spans.indexOf(s);
         const nextSpan = idx + 1 < spans.length ? spans[idx + 1] : null;
         const clipDur = Math.max(0.01, s.end - s.start);
         const mainFx = s.clip.audioFx ?? "none";
+        // A reversed clip reads from a buffer that is ALREADY backwards, so the
+        // read is an ordinary forward read starting at the offset that
+        // corresponds to this clip's out-point.
+        let buf = source;
+        let srcOffset = s.clip.in;
+        let bufAudioFx = mainFx;
+        let rate = s.clip.speed;
+        if (s.clip.reverse) {
+          const reversed = this.reverseBuffer(off, source, s.clip.mediaId, s.clip);
+          if (!reversed) continue; // nothing decodable in this trim: stay silent
+          const win = reverseWindow({
+            sourceDuration: source.duration,
+            inPoint: s.clip.in,
+            outPoint: s.clip.out,
+          })!;
+          buf = reversed;
+          srcOffset = reverseReadOffset(win, s.clip.out);
+          // The reversed buffer already ends where the clip ends, so any pitch
+          // effect would run it dry. Reversing and pitching together is a
+          // combination we do not fake.
+          bufAudioFx = "none";
+          rate = s.clip.speed;
+        }
+        const fxRate = audioFxRecipe(bufAudioFx).rate;
         // The main track is ducked by overlay clips that ask for it, exactly
         // as the preview ducks it.
         rampedSource(
           buf,
           Math.max(from, s.start),
-          s.clip.in,
+          srcOffset,
           clipDur,
-          s.clip.speed * audioFxRecipe(mainFx).rate,
+          rate * fxRate,
           (dt) =>
             mainClipGain(s.clip, s, nextSpan, s.start + dt, idx > 0) *
             this.duckFactor(s.start + dt),
-          mainFx,
+          bufAudioFx,
         );
       }
     }
@@ -5842,8 +5927,35 @@ export class Engine {
         const start = Math.max(0, c.start);
         const end = start + Math.max(0, c.duration);
         if (end <= from || start >= to) continue;
-        const buf = bufs.get(c.mediaId);
-        if (!buf) continue;
+        const source = bufs.get(c.mediaId);
+        if (!source) continue;
+        // A reversed audio overlay reads its sound backwards too — same trick as
+        // the main track: reverse the samples once, then read forward.
+        let buf = source;
+        let srcStart = 0;
+        let revWindow: { start: number; end: number } | null = null;
+        if (c.reverse) {
+          revWindow = reverseWindow({
+            sourceDuration: source.duration,
+            inPoint: 0,
+            outPoint: start + Math.max(0, c.duration),
+          });
+          if (!revWindow) continue;
+          const key = `${c.mediaId}:rev:${revWindow.start.toFixed(3)}:${revWindow.end.toFixed(3)}`;
+          let cached = this.reverseCache.get(key);
+          if (!cached) {
+            const chans: Float32Array<ArrayBuffer>[] = [];
+            for (let i = 0; i < source.numberOfChannels; i++) chans.push(source.getChannelData(i));
+            const flipped = reverseChannels(chans, source.sampleRate, revWindow);
+            if (!flipped.length || !flipped[0].length) continue;
+            cached = off.createBuffer(flipped.length, flipped[0].length, source.sampleRate);
+            for (let i = 0; i < flipped.length; i++) cached.copyToChannel(flipped[i], i);
+            this.reverseCache.set(key, cached);
+          }
+          buf = cached;
+          // The clip's own span of source, mirror-imaged inside the window.
+          srcStart = Math.max(0, revWindow.end - (start + Math.max(0, c.duration)));
+        }
         const vol = Math.max(0, Math.min(1, c.volume ?? 1));
         const fadeIn = Math.max(0, c.fadeIn ?? 0.15);
         const fadeOut = Math.max(0, c.fadeOut ?? 0.15);
@@ -5855,7 +5967,7 @@ export class Engine {
         rampedSource(
           buf,
           Math.max(from, start),
-          0,
+          srcStart,
           end - start,
           fxRate,
           (dt) => {
@@ -5993,6 +6105,9 @@ export class Engine {
     }
     this.els.clear();
     this.chromaCache.clear();
+    // Reversed copies of decoded audio can be large (a full copy of the
+    // samples); the engine is being thrown away, so drop them with it.
+    this.reverseCache.clear();
     this.keyColorCache.clear();
     try {
       void this.audioCtx?.close();

@@ -626,7 +626,7 @@ export function Inspector(p: Props) {
               <span>
                 Play backwards{" "}
                 <span className="text-muted-foreground text-[10px]">
-                  (audio muted, frame-stepped)
+                  (sound reversed too; silent on speed ramps)
                 </span>
               </span>
             </label>
@@ -1643,6 +1643,18 @@ export function Inspector(p: Props) {
                     onChange={(e) => p.onPatchOverlay(trackId, { loop: e.target.checked })}
                   />
                   Loop the footage
+                </label>
+                {/* Overlays can be reversed now, exactly like the main track.
+                    The picture is frame-stepped and the sound is mirrored in
+                    memory, so this works on a phone with no ffmpeg. */}
+                <label className="flex items-center gap-2 text-xs mt-1">
+                  <input
+                    type="checkbox"
+                    className="accent-fuchsia-400"
+                    checked={!!over.reverse}
+                    onChange={(e) => p.onPatchOverlay(trackId, { reverse: e.target.checked })}
+                  />
+                  Play overlay backwards
                 </label>
               </>
             )}
