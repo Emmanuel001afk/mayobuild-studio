@@ -1161,6 +1161,56 @@ the media and inspector panels and keeps only preview, transport, timeline and t
 bottom bar. That is a plausible route to "only the aspect area is left", but it is
 a hypothesis, not a measurement, and it is not logged as fixed.
 
+### Reverse and mirror: what exists, and what does not (Stage 12)
+
+Asked directly: *"it doesnt have reverse, mirror or does it"*. It has both, but
+neither had a pixel-level test, so this stage added them — and the exercise was
+worth it, because the first version of the mirror test was worthless.
+
+**Where they are.** Select a clip, then the inspector:
+
+| feature | control | section |
+|---|---|---|
+| play backwards | "Play backwards" checkbox | Speed & direction |
+| mirror | "↔ Flip horizontal" / "↕ Flip vertical" | Motion & keyframes (main) / Transform & keyframes (overlay) |
+
+On a phone the same panel is behind **Tune** in the bottom bar, then the **Anim**
+tab. It is easy to miss: `reverse` sits under *Speed*, not *Motion*, and the
+flips sit at the very bottom of the keyframe section.
+
+**Both were verified against real pixels**, not just against their own code, by
+rendering an asymmetric source (red left half, blue right half, green top strip)
+through `Engine.draw()`:
+
+- `flipX` swaps the halves; `flipY` moves the strip to the bottom.
+- An overlay flips **in place** — about its own centre, not the frame's. That is
+  the correct behaviour, but it means an overlay that happens to be a solid
+  colour looks untouched when mirrored.
+- `reverse` maps clip time to source time as `out - x`, so a reversed clip starts
+  at its out-point, ends at its in-point, and its middle is the middle frame.
+  **It is frame-stepped, not streamed**: the element is held paused and re-seeked
+  every frame, which is why its audio is muted. That is a real limitation — a
+  long reversed clip will be more expensive to scrub than a forward one.
+
+**The honest gaps.**
+
+- **A reversed clip has no working audio.** Muting is not a bug being hidden;
+  browsers cannot play a media element backwards, so the video is re-seeked and
+  the sound is dropped rather than left running forwards against a backwards
+  picture.
+- **Only main-track clips can be reversed.** `OverlayClip` has no `reverse` field
+  at all, so the inspector offers it for the main track and not for overlays.
+  Mirroring, by contrast, works on both.
+
+**The test that passed for the wrong reason.** The first overlay-mirror test used
+the harness's default solid-red overlay. Mirroring a solid colour changes
+nothing, so the test could not fail — and when the mutation run said so, the
+first suspicion was the engine. It was not: the *harness* imports the pre-built
+`.diag/b-*.mjs` bundles, so mutating `src/` and re-running proves nothing unless
+`scripts/audit-build.mjs --no-run` regenerates them first. Both mistakes are now
+written down here; the overlay test now uses an asymmetric source and asserts the
+halves actually swap.
+
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert

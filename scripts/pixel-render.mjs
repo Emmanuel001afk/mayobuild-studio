@@ -69,11 +69,39 @@ async function solid(r, g, b, w = 320, h = 180) {
   return img;
 }
 
+/** An ASYMMETRIC source: left half red, right half blue, top strip green.
+ *  Solid colours cannot tell a flip from a no-op — this one can, because every
+ *  candidate flip moves a different colour into a different corner. */
+async function corners(w = 320, h = 180) {
+  const c = createCanvas(w, h);
+  const x = c.getContext("2d");
+  x.fillStyle = "#ff0000";
+  x.fillRect(0, 0, w / 2, h);
+  x.fillStyle = "#0000ff";
+  x.fillRect(w / 2, 0, w / 2, h);
+  x.fillStyle = "#00ff00";
+  x.fillRect(0, 0, w, h * 0.15);
+  const img = new Image();
+  img.src = c.toBuffer("image/png");
+  await new Promise((res) => {
+    img.onload = res;
+    img.onerror = res;
+  });
+  return img;
+}
+
 const W = 320;
 const H = 180;
 
 /** Build an engine around one image clip, at time `at`, and render a frame. */
-async function render({ clip = {}, at = 0, overlay = null, tracks = null } = {}) {
+async function render({
+  clip = {},
+  at = 0,
+  overlay = null,
+  tracks = null,
+  source = null,
+  overlaySource = null,
+} = {}) {
   const p = T.newProject("px", "16:9");
   p.main.push({
     id: "m1",
@@ -96,11 +124,29 @@ async function render({ clip = {}, at = 0, overlay = null, tracks = null } = {})
 
   const e = new E.Engine(p);
   e.setMedia([
-    { id: "img1", name: "src.png", kind: "image", size: 10, createdAt: Date.now(), duration: 0, width: W, height: H },
-    { id: "img2", name: "ov.png", kind: "image", size: 10, createdAt: Date.now(), duration: 0, width: W, height: H },
+    {
+      id: "img1",
+      name: "src.png",
+      kind: "image",
+      size: 10,
+      createdAt: Date.now(),
+      duration: 0,
+      width: W,
+      height: H,
+    },
+    {
+      id: "img2",
+      name: "ov.png",
+      kind: "image",
+      size: 10,
+      createdAt: Date.now(),
+      duration: 0,
+      width: W,
+      height: H,
+    },
   ]);
-  const src = await solid(128, 128, 128);
-  const ov = await solid(255, 0, 0);
+  const src = source ? await source() : await solid(128, 128, 128);
+  const ov = overlaySource ? await overlaySource() : await solid(255, 0, 0);
   e.els.set("img1", { el: src, url: "a" });
   e.els.set("img2", { el: ov, url: "b" });
 
@@ -147,11 +193,25 @@ await t("an opacity curve FADES the rendered frame", async () => {
   // This is the assertion the whole harness exists for: the curve is applied,
   // or the pixels do not move. Wired-but-ignored cannot pass.
   const start = await render({
-    clip: { propCurves: { opacity: [{ x: 0, y: 1 }, { x: 1, y: 0 }] } },
+    clip: {
+      propCurves: {
+        opacity: [
+          { x: 0, y: 1 },
+          { x: 1, y: 0 },
+        ],
+      },
+    },
     at: 0.05,
   });
   const end = await render({
-    clip: { propCurves: { opacity: [{ x: 0, y: 1 }, { x: 1, y: 0 }] } },
+    clip: {
+      propCurves: {
+        opacity: [
+          { x: 0, y: 1 },
+          { x: 1, y: 0 },
+        ],
+      },
+    },
     at: 3.6,
   });
   // the background is black, so a faded clip is darker
@@ -163,11 +223,25 @@ await t("an opacity curve FADES the rendered frame", async () => {
 
 await t("a brightness curve CHANGES the rendered pixels over time", async () => {
   const dark = await render({
-    clip: { propCurves: { brightness: [{ x: 0, y: 0.25 }, { x: 1, y: 0.75 }] } },
+    clip: {
+      propCurves: {
+        brightness: [
+          { x: 0, y: 0.25 },
+          { x: 1, y: 0.75 },
+        ],
+      },
+    },
     at: 0.05,
   });
   const bright = await render({
-    clip: { propCurves: { brightness: [{ x: 0, y: 0.25 }, { x: 1, y: 0.75 }] } },
+    clip: {
+      propCurves: {
+        brightness: [
+          { x: 0, y: 0.25 },
+          { x: 1, y: 0.75 },
+        ],
+      },
+    },
     at: 3.6,
   });
   assert.ok(
@@ -187,7 +261,12 @@ await t("a brightness curve lands on the RIGHT value, not just somewhere brighte
   // ONCE overall — once in the CSS pass and NOT again in gradePixels (which only
   // handles temperature/tint/split/sharpen/vignette). A double application would
   // show up as 255-clipped output, which this catches.
-  const curve = { brightness: [{ x: 0, y: 0.5 }, { x: 1, y: 0.75 }] }; // 100% -> 150%
+  const curve = {
+    brightness: [
+      { x: 0, y: 0.5 },
+      { x: 1, y: 0.75 },
+    ],
+  }; // 100% -> 150%
   const expected = (128 * 1.5) | 0; // ~192 for a 128 grey source
   const plain = await render({ clip: { propCurves: curve }, at: 3.9 });
   const graded = await render({
@@ -199,10 +278,7 @@ await t("a brightness curve lands on the RIGHT value, not just somewhere brighte
   });
   const pv = plain.centre()[0];
   const gv = graded.centre()[0];
-  assert.ok(
-    Math.abs(pv - expected) <= 4,
-    `the CSS path should land on ${expected}, got ${pv}`,
-  );
+  assert.ok(Math.abs(pv - expected) <= 4, `the CSS path should land on ${expected}, got ${pv}`);
   // the centre of a vignette is unaffected, so the graded frame must match
   assert.ok(
     Math.abs(gv - expected) <= 6,
@@ -214,13 +290,27 @@ await t("a brightness curve lands on the RIGHT value, not just somewhere brighte
 
 await t("a scale curve RESIZES the picture", async () => {
   const small = await render({
-    clip: { propCurves: { scale: [{ x: 0, y: 0.1667 }, { x: 1, y: 0.5 }] } },
+    clip: {
+      propCurves: {
+        scale: [
+          { x: 0, y: 0.1667 },
+          { x: 1, y: 0.5 },
+        ],
+      },
+    },
     at: 0.05,
   });
   // at 0.05 s the curve is near its first point (0.5x) so the frame is mostly
   // black bars; later it fills the frame
   const big = await render({
-    clip: { propCurves: { scale: [{ x: 0, y: 0.1667 }, { x: 1, y: 0.5 }] } },
+    clip: {
+      propCurves: {
+        scale: [
+          { x: 0, y: 0.1667 },
+          { x: 1, y: 0.5 },
+        ],
+      },
+    },
     at: 3.9,
   });
   const cornerEarly = small.px(6, 6);
@@ -247,7 +337,12 @@ await t("an OVERLAY opacity curve fades the overlay, not the main track", async 
         x: 0,
         y: 0,
         opacity: 1,
-        propCurves: { opacity: [{ x: 0, y: 1 }, { x: 1, y: 0 }] },
+        propCurves: {
+          opacity: [
+            { x: 0, y: 1 },
+            { x: 1, y: 0 },
+          ],
+        },
       },
     });
   // Sample AFTER the built-in 0.4 s fade-in and before the 0.3 s fade-out, so
@@ -256,12 +351,99 @@ await t("an OVERLAY opacity curve fades the overlay, not the main track", async 
   const late = await mk(3.85);
   const e = early.centre();
   const l = late.centre();
-  assert.ok(e[0] > 200 && e[1] < 60, `the overlay should be solid red mid-clip, got ${e.slice(0, 3)}`);
-  assert.ok(l[1] > 90, `the overlay should have faded towards grey by the end, got ${l.slice(0, 3)}`);
+  assert.ok(
+    e[0] > 200 && e[1] < 60,
+    `the overlay should be solid red mid-clip, got ${e.slice(0, 3)}`,
+  );
+  assert.ok(
+    l[1] > 90,
+    `the overlay should have faded towards grey by the end, got ${l.slice(0, 3)}`,
+  );
   // and the fade must be a real gradient, not a jump at the sample points
   const mid = await mk(2.4);
   const m = mid.centre();
   assert.ok(m[1] > 20 && m[1] < 90, `mid-clip should be partially faded, got ${m.slice(0, 3)}`);
+});
+
+await t("flip horizontal MIRRORS the picture (left and right trade places)", async () => {
+  // Sample by FRACTION of the rendered canvas, not absolute pixels: the project
+  // is 16:9 and the engine renders 1920x1080 here, so a fixed coordinate is a
+  // different part of the frame than it looks.
+  const base = await render({ source: corners });
+  const flat = await render({ clip: { flipX: true }, source: corners });
+  const at = (r, fx, fy) => r.px(Math.round(fx * r.canvas.width), Math.round(fy * r.canvas.height));
+  const [bl, br] = [at(base, 0.15, 0.5), at(base, 0.85, 0.5)];
+  assert.ok(bl[0] > 200 && bl[2] < 60, `baseline left should be red, got ${bl}`);
+  assert.ok(br[2] > 200, `baseline right should be blue, got ${br}`);
+  const [fl, fr] = [at(flat, 0.15, 0.5), at(flat, 0.85, 0.5)];
+  assert.ok(fl[2] > 200, `left should now be BLUE, got ${fl}`);
+  assert.ok(fr[0] > 200, `right should now be RED, got ${fr}`);
+});
+
+await t("flip vertical MOVES the top strip to the bottom", async () => {
+  const base = await render({ source: corners });
+  const flat = await render({ clip: { flipY: true }, source: corners });
+  const at = (r, fx, fy) => r.px(Math.round(fx * r.canvas.width), Math.round(fy * r.canvas.height));
+  // the source has a green strip across its top 15%
+  assert.ok(at(base, 0.5, 0.05)[1] > 200, "baseline top should be the green strip");
+  assert.ok(
+    at(flat, 0.5, 0.05)[1] < 100,
+    `top should no longer be green, got ${at(flat, 0.5, 0.05)}`,
+  );
+  assert.ok(at(flat, 0.5, 0.95)[1] > 200, `bottom should now be GREEN, got ${at(flat, 0.5, 0.95)}`);
+});
+
+await t("an OVERLAY can be mirrored too, not just the main track", async () => {
+  // Overlays are drawn by a different code path from the main track, so a flip
+  // that works on the main track proves nothing about them. The overlay must be
+  // ASYMMETRIC: mirroring a solid colour is invisible, so it would pass whether
+  // the flip worked or not.
+  //
+  // Note the flip mirrors about the OVERLAY's own centre, not the frame — that
+  // is the correct behaviour (mirror in place), so the test checks the colours
+  // SWAP rather than the overlay moving.
+  const ov = {
+    id: "o1",
+    mediaId: "img2",
+    start: 0,
+    duration: 4,
+    kind: "image",
+    x: 0,
+    y: 0,
+    scale: 0.6,
+  };
+  const row = (r) => {
+    const out = [];
+    for (let x = 0; x < r.canvas.width; x += 4) {
+      const d = r.px(x, Math.round(r.canvas.height / 2));
+      if (d[0] > 150 && d[2] < 90) out.push("R");
+      else if (d[2] > 150 && d[0] < 90) out.push("B");
+    }
+    return out.join("");
+  };
+  // at: 1 — an overlay has a built-in 0.4 s fade-in, so t=0 renders nothing.
+  const base = row(await render({ overlay: ov, at: 1, overlaySource: corners }));
+  const flat = row(
+    await render({ overlay: { ...ov, flipX: true }, at: 1, overlaySource: corners }),
+  );
+  assert.ok(
+    base.includes("R") && base.includes("B"),
+    `the overlay should show both halves, got ${base}`,
+  );
+  assert.ok(/^R+B+$/.test(base), `baseline should be red half then blue half, got ${base}`);
+  assert.ok(/^B+R+$/.test(flat), `mirrored overlay should be BLUE then RED, got ${flat}`);
+  assert.ok(Math.abs(base.length - flat.length) <= 2, "mirroring must not resize the overlay");
+});
+
+await t("reverse plays the clip BACKWARDS from its out-point", async () => {
+  // A reverse clip is frame-stepped: the element is held paused and re-seeked to
+  // the mirrored source position. So the mapping is what must be right, and it
+  // is pure maths — assert it at both ends and in the middle.
+  const c = { in: 1, out: 5, speed: 1, reverse: true, filter: "none", fit: "cover" };
+  assert.ok(Math.abs(T.mainSrcAt(c, 0) - 5) < 0.01, "a reversed clip STARTS at its out-point");
+  assert.ok(Math.abs(T.mainSrcAt(c, 4) - 1) < 0.01, "and ENDS at its in-point");
+  assert.ok(Math.abs(T.mainSrcAt(c, 2) - 3) < 0.02, "halfway through is the middle frame");
+  assert.equal(T.mainRateAt(c, 2), 1, "reverse is frame-stepped, so the element rate stays 1");
 });
 
 await t("a fresh engine with no curves is unchanged by all of this", async () => {
