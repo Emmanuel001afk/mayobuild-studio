@@ -80,6 +80,11 @@ jobs:
       - name: Native export (real ffmpeg — cuts, gain, reversed audio)
         run: |
           npm install --no-save --ignore-scripts @ffmpeg-installer/linux-x64 @ffprobe-installer/linux-x64
+          # The ffprobe tarball ships WITHOUT the execute bit (ffmpeg's has it),
+          # so this step failed on its first run with EACCES. Set it explicitly
+          # rather than relying on how npm happens to unpack a package.
+          chmod +x node_modules/@ffmpeg-installer/linux-x64/ffmpeg \
+                   node_modules/@ffprobe-installer/linux-x64/ffprobe
           MAYOCUT_TEST_FFMPEG="$PWD/node_modules/@ffmpeg-installer/linux-x64/ffmpeg" \
           MAYOCUT_TEST_FFPROBE="$PWD/node_modules/@ffprobe-installer/linux-x64/ffprobe" \
             node --test tests/native-export.test.cjs tests/media-tool-paths.test.cjs
