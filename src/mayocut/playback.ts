@@ -89,3 +89,66 @@ export function isPhoneLayout(input: {
 
 /** Media query matching the same rule, for `matchMedia`. */
 export const PHONE_LAYOUT_QUERY = "(max-width: 767px), ((max-height: 500px) and (pointer: coarse))";
+
+/**
+ * Should the last painted frame be carried instead of drawing nothing?
+ *
+ * The report: "if you edit and add videos together … it shows a mini black
+ * screen instead of seamlessly". At a cut the incoming clip's decoder has not
+ * produced its first frame yet, so `drawMainItem` returns having painted
+ * NOTHING — and `draw()` has already cleared the canvas to the project
+ * background. On a phone that is several frames of black, at every cut.
+ *
+ * Carrying the previous frame is what every editor does and what the eye
+ * expects: the outgoing picture holds for a frame or two rather than the
+ * screen blinking. A hard cut hides this because both clips look similar;
+ * a cut between two different shots makes it a visible flash.
+ *
+ * The bound matters. Carrying for ever after the media is deleted, or while a
+ * seek sits unfinished for seconds, would freeze the preview on stale content
+ * and look like a hang. Past the limit we let the frame stand on its own
+ * (background + whatever else is on screen) rather than pretending.
+ */
+export function shouldHoldLastFrame(input: {
+  /** nothing was painted for the main track this frame */
+  mainMissing: boolean;
+  /** how long the hold has been running, milliseconds */
+  heldMs: number;
+  /** longest a stale frame may stand in for live picture */
+  limitMs: number;
+}): boolean {
+  if (!input.mainMissing) return false;
+  if (!Number.isFinite(input.heldMs) || input.heldMs < 0) return false;
+  const limit = Number.isFinite(input.limitMs) && input.limitMs > 0 ? input.limitMs : 250;
+  return input.heldMs <= limit;
+}
+
+/**
+ * Can one decoder element serve both the main track and a picture overlay?
+ *
+ * No. The engine keeps ONE media element per source (`els` is keyed by
+ * mediaId), and both the main-track branch and the overlay branch seek that
+ * element to *their* idea of the current frame. Using the same video as an
+ * overlay therefore produces two competing seeks every frame, each one
+ * cancelling the other — which the browser reports as a never-ready element, so
+ * the transport buffers.
+ *
+ * The report called it exactly right: "why if you add an overlay preparing of
+ * video shows almost every time". It is not the cost of decoding two streams;
+ * it is one decoder being fought over.
+ *
+ * Until a second decoder per source exists, the honest behaviour is to let the
+ * MAIN track own the element and pin the overlay to a still frame taken from
+ * the same source, rather than stalling the whole transport. A pinned frame is a
+ * smaller loss than a preview that cannot play.
+ */
+export function overlaySharesMainVideo(input: {
+  overlayMediaId?: string | null;
+  mainMediaIds: readonly string[];
+  overlayKind?: string;
+}): boolean {
+  if (input.overlayKind !== "video") return false;
+  const id = input.overlayMediaId;
+  if (!id) return false;
+  return input.mainMediaIds.includes(id);
+}

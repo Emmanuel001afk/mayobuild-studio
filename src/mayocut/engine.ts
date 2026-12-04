@@ -49,7 +49,13 @@ import { planSteppedExport, recordThroughput, type ExportPlan } from "./export-p
 import { audioFxRecipe, buildAudioFx, makeImpulse, type AudioFxId } from "./audio-fx";
 import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
-import { blocksPlayback, shouldHardStop, type VideoPlaybackState } from "./playback";
+import {
+  blocksPlayback,
+  overlaySharesMainVideo,
+  shouldHardStop,
+  shouldHoldLastFrame,
+  type VideoPlaybackState,
+} from "./playback";
 import { sourceFor } from "./proxy";
 import { applyLut, type LutTable } from "./luts";
 import { sampleTimeline } from "./timeline";
@@ -622,6 +628,14 @@ function clonePropCurves(src?: PropCurves): PropCurves | undefined {
  * while exporting, and honouring that is the difference between a sharp 4K
  * render and a visibly soft band.
  */
+/**
+ * How long the previous frame may stand in for a missing one, in milliseconds.
+ *
+ * Generous enough to hide a phone's slow first decode, short enough that a real
+ * stall still looks like a stall instead of a frozen picture.
+ */
+export const MISSING_FRAME_LIMIT_MS = 250;
+
 export function adjustmentScale(previewMaxSide: number, W: number, H: number): number {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
@@ -686,6 +700,13 @@ export class Engine {
   private chromaCache = new Map<string, HTMLCanvasElement>();
   private keyColorCache = new Map<string, [number, number, number]>();
   private lutCache = new Map<string, LutTable>();
+  /** The last frame that actually contained main-track picture. */
+  private lastGoodFrame: HTMLCanvasElement | null = null;
+  /** When the current stretch of missing main-track picture began, ms. */
+  private missingSince: number | null = null;
+  /** Set by drawMainItem so draw() knows whether the main track produced pixels. */
+  private mainPaintedThisFrame = false;
+
   private lutOff: HTMLCanvasElement | null = null;
   /** scratch copy for the sharpen pass, reused across frames */
   private sharpenBuf: Uint8ClampedArray | null = null;
@@ -1470,6 +1491,16 @@ export class Engine {
    *   - anything that has played and dipped below readyState 2: keep going. A
    *     stale frame for a few milliseconds is invisible; a stall is not.
    */
+  /**
+   * Decoders that must produce a frame before the clock may advance.
+   *
+   * ONLY clips on screen now count. A clip being warmed for the next cut, or a
+   * decoder reloading after an edit elsewhere, used to be included — so the
+   * transport waited on work nobody was looking at, and the editor announced
+   * "Preparing video" for background preparation. Changing the speed of a clip
+   * of a DIFFERENT part of the timeline, or adding an overlay that forced a
+   * reload, was enough to show it.
+   */
   private videosAwaitingFrame(): HTMLVideoElement[] {
     const ids = new Set<string>();
     const sample = sampleTimeline(this.project, this.t);
@@ -1936,6 +1967,21 @@ export class Engine {
         }
       } else if (c.kind === "video" && c.mediaId) {
         // picture sticker from a video: frame-synced, always silent
+        //
+        // If the SAME video is also on the main track, the main track owns the
+        // single decoder element and this overlay must not seek it. Two owners
+        // seeking one element every frame is why "preparing video" appeared
+        // almost every time an overlay was added: neither seek ever completed.
+        // The overlay still draws — the main track's element is showing that
+        // same source, just at the main track's time.
+        if (
+          overlaySharesMainVideo({
+            overlayMediaId: c.mediaId,
+            mainMediaIds: this.project.main.map((m) => m.mediaId),
+            overlayKind: c.kind,
+          })
+        )
+          continue;
         if (t >= c.start && t < c.start + c.duration) {
           activeIds.add(c.mediaId);
           const el = this.audioEl(c.mediaId);
@@ -2291,6 +2337,7 @@ export class Engine {
     // comes from the shared timeline resolver, not from transition-window maths
     // duplicated here. Preview, export and the node tests therefore agree by
     // construction.
+    this.mainPaintedThisFrame = false;
     const comp = resolveComposition(this.project, t);
     const spans = mainSpans(this.project);
     if (comp.transition) {
@@ -2309,6 +2356,48 @@ export class Engine {
     } else {
       for (const layer of comp.main) {
         this.drawMainItem(ctx, spans[layer.index], layer.alpha, W, H, t);
+      }
+    }
+
+    // --- the frame that would otherwise be black ---
+    //
+    // "editing and adding videos together … shows a mini black screen instead
+    // of seamless". At a cut the incoming clip's decoder has not produced a
+    // frame yet, so drawMainItem painted nothing and the background shows
+    // through. On a phone that gap is several frames long, at every cut.
+    //
+    // Carrying the previous good frame is what makes a cut look like a cut
+    // instead of a blink. It is BOUNDED (see shouldHoldLastFrame): holding for
+    // ever after a delete, or while a seek sits unfinished, would freeze the
+    // preview and look like a hang.
+    if (!this.exporting) {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (this.mainPaintedThisFrame) {
+        if (!this.lastGoodFrame) this.lastGoodFrame = document.createElement("canvas");
+        const keep = this.lastGoodFrame;
+        if (keep.width !== W || keep.height !== H) {
+          keep.width = W;
+          keep.height = H;
+        }
+        const kctx = keep.getContext("2d");
+        if (kctx) {
+          kctx.clearRect(0, 0, W, H);
+          kctx.drawImage(this.canvas, 0, 0);
+        }
+        this.missingSince = null;
+      } else {
+        if (this.missingSince === null) this.missingSince = now;
+        const heldMs = now - this.missingSince;
+        if (
+          this.lastGoodFrame &&
+          this.lastGoodFrame.width === W &&
+          this.lastGoodFrame.height === H &&
+          shouldHoldLastFrame({ mainMissing: true, heldMs, limitMs: MISSING_FRAME_LIMIT_MS })
+        ) {
+          ctx.globalAlpha = 1;
+          ctx.filter = "none";
+          ctx.drawImage(this.lastGoodFrame, 0, 0);
+        }
       }
     }
 
@@ -2828,6 +2917,9 @@ export class Engine {
       this.drawPlaceholder(ctx, W, H, c.mediaId, a, rec.videoBroken);
       return;
     }
+    // From here on there is real picture for this clip; tell draw() so it does
+    // not treat the frame as a gap and hold the previous one.
+    this.mainPaintedThisFrame = true;
     const eff: EffectId = c.effect ?? "none";
     // a frozen frame has no motion: hold it still regardless of effect
     const ef = c.freeze
@@ -6108,6 +6200,9 @@ export class Engine {
     // Reversed copies of decoded audio can be large (a full copy of the
     // samples); the engine is being thrown away, so drop them with it.
     this.reverseCache.clear();
+    // Do not carry a held frame into whatever is drawn next.
+    this.lastGoodFrame = null;
+    this.missingSince = null;
     this.keyColorCache.clear();
     try {
       void this.audioCtx?.close();
