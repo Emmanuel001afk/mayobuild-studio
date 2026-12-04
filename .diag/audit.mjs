@@ -4019,6 +4019,59 @@ await t('overlays can be reversed, and their sound is mirrored too', () => {
   assert.equal(TL.overlaySourceTime({ ...clip, speed: 2 }, 0), 10);
 });
 
+await t('a cut holds the previous frame briefly, then gives up', () => {
+  // The black-flash fix must not become a frozen preview. Holding is right for
+  // a frame or two of decode; holding for ever after a delete looks like a hang.
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: false, heldMs: 0, limitMs: 250 }), false,
+    'nothing to hold when the main track painted');
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: 16, limitMs: 250 }), true);
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: 250, limitMs: 250 }), true);
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: 251, limitMs: 250 }), false,
+    'past the bound the frame must stand on its own');
+  // nonsense must not produce an unbounded hold
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: Number.NaN, limitMs: 250 }), false);
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: -5, limitMs: 250 }), false);
+  // a missing/zero limit falls back to a bounded default rather than for ever
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: 100, limitMs: 0 }), true);
+  assert.equal(PB.shouldHoldLastFrame({ mainMissing: true, heldMs: 9999, limitMs: 0 }), false);
+});
+
+await t('the same video used as an overlay does not fight the main track for its decoder', () => {
+  // ONE element per source (els is keyed by mediaId). If an overlay also seeks
+  // it, two owners issue competing seeks every frame and neither completes —
+  // which the browser reports as a never-ready element, so the transport
+  // buffers. That is "preparing video shows almost every time I add an overlay".
+  const main = ['a', 'b'];
+  assert.equal(
+    PB.overlaySharesMainVideo({ overlayMediaId: 'a', mainMediaIds: main, overlayKind: 'video' }),
+    true,
+    'the same clip on both tracks must be detected',
+  );
+  assert.equal(
+    PB.overlaySharesMainVideo({ overlayMediaId: 'c', mainMediaIds: main, overlayKind: 'video' }),
+    false,
+    'a different source is a separate decoder and is fine',
+  );
+  // images and text are not decoders at all
+  assert.equal(
+    PB.overlaySharesMainVideo({ overlayMediaId: 'a', mainMediaIds: main, overlayKind: 'image' }),
+    false,
+  );
+  assert.equal(
+    PB.overlaySharesMainVideo({ overlayMediaId: 'a', mainMediaIds: main, overlayKind: 'text' }),
+    false,
+  );
+  assert.equal(PB.overlaySharesMainVideo({ overlayMediaId: null, mainMediaIds: main, overlayKind: 'video' }), false);
+});
+
+await t('the overlay sync actually applies that rule', () => {
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  const at = src.indexOf('if (c.kind === "video" && c.mediaId) {');
+  assert.ok(at > 0, 'the overlay video branch is gone');
+  const body = src.slice(at, at + 1400);
+  assert.ok(/overlaySharesMainVideo\(/.test(body), 'the overlay branch must check for a shared decoder');
+});
+
 console.log('ripple.ts — deleting without desyncing the timeline');
 const mkTracks = () => [
   { id: 't_text', name: 'Text', clips: [{ id: 'cap', kind: 'text', start: 7, duration: 2 }] },

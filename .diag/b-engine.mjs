@@ -5710,6 +5710,18 @@ function shouldHardStop(states) {
   if (relevant.length === 0) return false;
   return relevant.every((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm);
 }
+function shouldHoldLastFrame(input) {
+  if (!input.mainMissing) return false;
+  if (!Number.isFinite(input.heldMs) || input.heldMs < 0) return false;
+  const limit = Number.isFinite(input.limitMs) && input.limitMs > 0 ? input.limitMs : 250;
+  return input.heldMs <= limit;
+}
+function overlaySharesMainVideo(input) {
+  if (input.overlayKind !== "video") return false;
+  const id = input.overlayMediaId;
+  if (!id) return false;
+  return input.mainMediaIds.includes(id);
+}
 
 // src/mayocut/proxy.ts
 function sourceFor(consumer, originalUrl, proxyUrl) {
@@ -6294,6 +6306,7 @@ function clonePropCurves(src) {
   }
   return Object.keys(out).length ? out : void 0;
 }
+var MISSING_FRAME_LIMIT_MS = 250;
 function adjustmentScale(previewMaxSide, W, H) {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
@@ -6334,6 +6347,12 @@ var Engine = class {
   chromaCache = /* @__PURE__ */ new Map();
   keyColorCache = /* @__PURE__ */ new Map();
   lutCache = /* @__PURE__ */ new Map();
+  /** The last frame that actually contained main-track picture. */
+  lastGoodFrame = null;
+  /** When the current stretch of missing main-track picture began, ms. */
+  missingSince = null;
+  /** Set by drawMainItem so draw() knows whether the main track produced pixels. */
+  mainPaintedThisFrame = false;
   lutOff = null;
   /** scratch copy for the sharpen pass, reused across frames */
   sharpenBuf = null;
@@ -6984,6 +7003,16 @@ var Engine = class {
    *   - anything that has played and dipped below readyState 2: keep going. A
    *     stale frame for a few milliseconds is invisible; a stall is not.
    */
+  /**
+   * Decoders that must produce a frame before the clock may advance.
+   *
+   * ONLY clips on screen now count. A clip being warmed for the next cut, or a
+   * decoder reloading after an edit elsewhere, used to be included — so the
+   * transport waited on work nobody was looking at, and the editor announced
+   * "Preparing video" for background preparation. Changing the speed of a clip
+   * of a DIFFERENT part of the timeline, or adding an overlay that forced a
+   * reload, was enough to show it.
+   */
   videosAwaitingFrame() {
     const ids = /* @__PURE__ */ new Set();
     const sample = sampleTimeline(this.project, this.t);
@@ -7389,6 +7418,12 @@ var Engine = class {
           }
         }
       } else if (c.kind === "video" && c.mediaId) {
+        if (overlaySharesMainVideo({
+          overlayMediaId: c.mediaId,
+          mainMediaIds: this.project.main.map((m) => m.mediaId),
+          overlayKind: c.kind
+        }))
+          continue;
         if (t >= c.start && t < c.start + c.duration) {
           activeIds.add(c.mediaId);
           const el = this.audioEl(c.mediaId);
@@ -7687,6 +7722,7 @@ var Engine = class {
     ctx.globalCompositeOperation = "source-over";
     ctx.fillStyle = this.project.background || "#000";
     ctx.fillRect(0, 0, W, H);
+    this.mainPaintedThisFrame = false;
     const comp = resolveComposition(this.project, t);
     const spans = mainSpans(this.project);
     if (comp.transition) {
@@ -7705,6 +7741,31 @@ var Engine = class {
     } else {
       for (const layer of comp.main) {
         this.drawMainItem(ctx, spans[layer.index], layer.alpha, W, H, t);
+      }
+    }
+    if (!this.exporting) {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (this.mainPaintedThisFrame) {
+        if (!this.lastGoodFrame) this.lastGoodFrame = document.createElement("canvas");
+        const keep = this.lastGoodFrame;
+        if (keep.width !== W || keep.height !== H) {
+          keep.width = W;
+          keep.height = H;
+        }
+        const kctx = keep.getContext("2d");
+        if (kctx) {
+          kctx.clearRect(0, 0, W, H);
+          kctx.drawImage(this.canvas, 0, 0);
+        }
+        this.missingSince = null;
+      } else {
+        if (this.missingSince === null) this.missingSince = now;
+        const heldMs = now - this.missingSince;
+        if (this.lastGoodFrame && this.lastGoodFrame.width === W && this.lastGoodFrame.height === H && shouldHoldLastFrame({ mainMissing: true, heldMs, limitMs: MISSING_FRAME_LIMIT_MS })) {
+          ctx.globalAlpha = 1;
+          ctx.filter = "none";
+          ctx.drawImage(this.lastGoodFrame, 0, 0);
+        }
       }
     }
     for (const layer of comp.overlays) {
@@ -8102,6 +8163,7 @@ var Engine = class {
       this.drawPlaceholder(ctx, W, H, c.mediaId, a, rec.videoBroken);
       return;
     }
+    this.mainPaintedThisFrame = true;
     const eff = c.effect ?? "none";
     const ef = c.freeze ? { tx: 0, ty: 0, scale: 1, rot: 0 } : this.effectTransform(c, localT, W, H, mainClipDuration(c));
     ctx.save();
@@ -10871,6 +10933,8 @@ var Engine = class {
     this.els.clear();
     this.chromaCache.clear();
     this.reverseCache.clear();
+    this.lastGoodFrame = null;
+    this.missingSince = null;
     this.keyColorCache.clear();
     try {
       void this.audioCtx?.close();
@@ -10920,6 +10984,7 @@ function gifIndices(rgba, palette, dither) {
 export {
   Engine,
   FILTER_PRESETS,
+  MISSING_FRAME_LIMIT_MS,
   adjustmentScale,
   animAt,
   buildFilterCss,

@@ -101,6 +101,8 @@ async function render({
   tracks = null,
   source = null,
   overlaySource = null,
+  elements = null,
+  background = null,
 } = {}) {
   const p = T.newProject("px", "16:9");
   p.main.push({
@@ -121,6 +123,7 @@ async function render({
   });
   if (overlay) p.tracks[0].clips.push(overlay);
   if (tracks) for (const tr of tracks) p.tracks.push(tr);
+  if (background) p.background = background;
 
   const e = new E.Engine(p);
   e.setMedia([
@@ -149,6 +152,7 @@ async function render({
   const ov = overlaySource ? await overlaySource() : await solid(255, 0, 0);
   e.els.set("img1", { el: src, url: "a" });
   e.els.set("img2", { el: ov, url: "b" });
+  if (elements) for (const [id, el] of Object.entries(elements)) e.els.set(id, { el, url: id });
 
   const cv = createCanvas(W, H);
   e.bind(cv);
@@ -444,6 +448,116 @@ await t("reverse plays the clip BACKWARDS from its out-point", async () => {
   assert.ok(Math.abs(T.mainSrcAt(c, 4) - 1) < 0.01, "and ENDS at its in-point");
   assert.ok(Math.abs(T.mainSrcAt(c, 2) - 3) < 0.02, "halfway through is the middle frame");
   assert.equal(T.mainRateAt(c, 2), 1, "reverse is frame-stepped, so the element rate stays 1");
+});
+
+await t("a CUT does not flash black while the incoming clip is still decoding", async () => {
+  // The report: "if you edit and add videos together … it shows a mini black
+  // screen instead of seamlessly". At a cut the incoming decoder has not
+  // produced its first frame, `drawMainItem` paints nothing, and the canvas has
+  // already been cleared to the project background. On a phone that gap is
+  // several frames, at every cut.
+  //
+  // A green background makes the failure unmistakable: green means NO picture
+  // was drawn. The first clip is red, so holding the previous frame must keep
+  // the centre red rather than letting the background through.
+  const red = await solid(255, 0, 0);
+  // a video element that has not decoded anything yet
+  class ColdVideo {
+    constructor() {
+      this.readyState = 0;
+      this.videoWidth = 0;
+      this.videoHeight = 0;
+      this.currentTime = 0;
+      this.paused = true;
+      this.preload = "auto";
+    }
+    play() {
+      return Promise.resolve();
+    }
+    pause() {}
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  globalThis.HTMLVideoElement = ColdVideo;
+  const p = T.newProject("seam", "16:9");
+  p.background = "#00ff00";
+  const mk = (id, mediaId, at) => ({
+    id,
+    mediaId,
+    in: at,
+    out: at + 2,
+    speed: 1,
+    reverse: false,
+    filter: "none",
+    fit: "cover",
+    adjust: { brightness: 100, contrast: 100, saturation: 100, hue: 0 },
+    volume: 1,
+    muted: true,
+    transitionIn: "none",
+    transitionDur: 0,
+  });
+  p.main = [mk("a", "warm", 0), mk("b", "cold", 0)];
+  const e = new E.Engine(p);
+  e.setMedia(
+    [1, 2].map(() => ({
+      id: "",
+      name: "",
+      kind: "video",
+      size: 1,
+      createdAt: 1,
+      duration: 4,
+      width: W,
+      height: H,
+    })),
+  );
+  e.setMedia([
+    {
+      id: "warm",
+      name: "warm",
+      kind: "video",
+      size: 1,
+      createdAt: 1,
+      duration: 4,
+      width: W,
+      height: H,
+    },
+    {
+      id: "cold",
+      name: "cold",
+      kind: "video",
+      size: 1,
+      createdAt: 1,
+      duration: 4,
+      width: W,
+      height: H,
+    },
+  ]);
+  const cv = createCanvas(W, H);
+  e.bind(cv);
+  e.canvas = cv;
+  e.ctx = cv.getContext("2d");
+  // clip A is a real image element, so it paints; clip B never decodes
+  e.els.set("warm", { el: red, url: "a" });
+  e.els.set("cold", { el: new ColdVideo(), url: "b" });
+  e.t = 0.5;
+  e.draw();
+  const at = (x, y) => {
+    const d = e.ctx.getImageData(x, y, 1, 1).data;
+    return [d[0], d[1], d[2]];
+  };
+  const good = at(Math.round(W / 2), Math.round(H / 2));
+  assert.ok(good[0] > 200 && good[1] < 60, `clip A should be red, got ${good}`);
+  // Step INSIDE clip B, where B has nothing to show. Not "just before the
+  // cut": clip spans are widened by transitions, so a time near the boundary
+  // still resolves to clip A and would test nothing.
+  e.t = 2.2;
+  e.draw();
+  const seam = at(Math.round(W / 2), Math.round(H / 2));
+  assert.ok(
+    !(seam[1] > 200 && seam[0] < 60),
+    `the background showed through at the cut — that is the black flash. got ${seam}`,
+  );
+  assert.ok(seam[0] > 200, `the previous frame should be held at the cut, got ${seam}`);
 });
 
 await t("a fresh engine with no curves is unchanged by all of this", async () => {

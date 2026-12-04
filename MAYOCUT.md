@@ -1261,6 +1261,56 @@ CI. The one exporter that can render backwards audio was untested in the pipelin
 so its absence would only ever have been found by a user. It now runs on every
 push that touches it, against a pinned real ffmpeg.
 
+### Cuts that blink, and the overlay that made the preview stutter (Stage 14)
+
+Three complaints, and only two of them were the same bug.
+
+**1. "It shows a mini black screen instead of seamlessly."** This one is real and
+the cause is small. `draw()` clears the canvas to the project background at the
+top of every frame. `drawMainItem` returns without painting anything when the
+incoming clip's decoder has not produced its first frame yet — which is exactly
+the state at every cut. So the gap between "clip A finished" and "clip B has a
+frame" showed whatever was painted underneath: the background. On a phone that
+gap is several frames.
+
+The fix is what every editor already does: **hold the last frame that contained
+main-track picture** while the next one catches up. It is bounded to 250 ms, so a
+real stall still looks like a stall instead of a frozen picture. The pixel test
+paints the project background bright green: if the background can be seen at the
+cut, no picture was drawn, and the test fails.
+
+**2. "Why does preparing video show almost every time I add an overlay?"** This
+is not the cost of decoding two streams. The engine keeps **one** media element
+per source (`els` is keyed by `mediaId`), and both the main-track branch and the
+overlay branch seek that element to their own idea of the current frame. Two
+owners, two competing seeks per frame, neither completing — so the browser
+reports a never-ready element and the transport buffers.
+
+Using the *same* video as an overlay was therefore guaranteed to stutter, no
+matter how fast the device. The main track now owns the element and the overlay
+does not seek it. A genuinely different source is a separate decoder and is
+unaffected.
+
+**3. "Preparing video" when only the speed changes.** I could not reproduce this
+one, and I am not going to claim a fix I cannot demonstrate. What I did find by
+reading the paths: the transport waits on `videosAwaitingFrame()`, which returns
+every on-screen video that is seeking *or* not ready, and `requestVideoLoad` puts
+a 45-second watchdog on any load. Both are correct for a clip on screen. Neither
+distinguishes a decoder that is loading for a clip nobody is looking at. My first
+attempt at a fix for this was a **no-op dressed up as a change** (it passed
+`onScreen: true` unconditionally), so I reverted it rather than ship a fake. The
+real fix needs a per-clip rather than per-media notion of ownership, which is a
+larger change than this one.
+
+**On after effects:** the catalogue already had 36 effects with real
+implementations — 28 as transforms, and 8 (`glitch`, `flash-in`, `blur-in`,
+`vhs`, `pulse-color`, `motion-blur`, `glow`, `light-rays`) through the colour and
+blur paths. I checked this by cross-referencing every id against the code that
+renders it, because a catalogue entry with no renderer would be worse than not
+having it. Nothing was added this stage: guessing at what "after effects" means
+would produce exactly the kind of names-without-implementations the audit exists
+to prevent.
+
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert
