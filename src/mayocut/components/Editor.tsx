@@ -89,6 +89,7 @@ import {
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
 import { gifSpanMs } from "../export-plan";
+import { showPreparingBadge } from "../playback";
 import { findSharedSourceConflicts, makeRenderPlan } from "../timeline";
 import { Timeline } from "./Timeline";
 import { Inspector } from "./Inspector";
@@ -255,6 +256,14 @@ export function Editor({
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  /**
+   * When the current wait began, and the clock used to decide whether to show
+   * the badge. The badge used to appear the instant a frame was pending — on
+   * every cut — and pulled the eye away from the edit. A short delay means it
+   * only appears for a wait the user would actually notice.
+   */
+  const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null);
+  const [badgeClock, setBadgeClock] = useState(0);
   const [selection, setSelection] = useState<Selection>(null);
   const [pps, setPps] = useState(48); // pixels per second (zoom)
   const [loop, setLoop] = useState(true);
@@ -431,7 +440,10 @@ export function Editor({
     eng.previewMaxSide = device().limits.previewMaxSide;
     eng.onTime = (v) => setT(v);
     eng.onPlayingChange = (v) => setPlaying(v);
-    eng.onBufferingChange = (v) => setBuffering(v);
+    eng.onBufferingChange = (v) => {
+      setBuffering(v);
+      setWaitStartedAt(v ? performance.now() : null);
+    };
     eng.onVersion = () => {
       setDrawVersion((v) => v + 1);
       setProject({ ...eng.project });
@@ -2233,6 +2245,18 @@ export function Editor({
 
   // Video at the playhead that this device can't decode (runtime-confirmed
   // or flagged at import) — explain it instead of a mysterious placeholder.
+  /**
+   * Tick a clock while a wait is pending, so the badge can decide whether the
+   * wait is long enough to mention. Runs only during a wait: a per-frame timer
+   * for an idle editor would be pure waste on a phone.
+   */
+  useEffect(() => {
+    if (waitStartedAt === null) return;
+    const id = window.setInterval(() => setBadgeClock(performance.now()), 90);
+    setBadgeClock(performance.now());
+    return () => window.clearInterval(id);
+  }, [waitStartedAt]);
+
   const brokenAtPlayhead = (() => {
     const eng = engineRef.current;
     if (!eng) return null;
@@ -3073,10 +3097,14 @@ export function Editor({
           onDragEnd={onOverlayDragEnd}
         />
       </div>
-      {buffering && !brokenAtPlayhead && (
+      {showPreparingBadge({
+        waitingSince: waitStartedAt,
+        now: badgeClock,
+        brokenAtPlayhead: !!brokenAtPlayhead,
+      }) && (
         <div
           role="status"
-          className="absolute bottom-2 left-2 rounded bg-black/75 text-white px-2 py-1 text-xs pointer-events-none"
+          className="absolute bottom-2 left-2 rounded bg-black/60 text-white/80 px-1.5 py-0.5 text-[10px] pointer-events-none"
         >
           Preparing video…
         </div>

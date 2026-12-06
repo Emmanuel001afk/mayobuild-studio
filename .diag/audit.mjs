@@ -2774,6 +2774,164 @@ await t('a degenerate timeline does not make Play start somewhere odd', () => {
   assert.equal(PB.playbackStartTime(3, 0), 0);
   assert.equal(PB.playbackStartTime(3, Number.NaN), 0);
 });
+await t('the ENGINE actually uses the warm guard, not just the policy', () => {
+  // A green policy test proves nothing if the loop still pauses everything. This
+  // checks the shipped call sites, because that is where the bug lived.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const syncStart = src.indexOf('private syncElements(hard: boolean)');
+  const syncEnd = src.indexOf('private activeAudioEls(', syncStart);
+  const sync = src.slice(syncStart, syncEnd);
+  assert.ok(syncStart > 0, 'syncElements moved — update this test');
+  // The warm set must be built in syncElements and passed to the pause guard.
+  assert.match(sync, /this\.warmSet = new Set\(\s*warmTargets\(/, 'warm set is not built from warmTargets');
+  // Calling the guard is not enough — its answer must be what decides. A mutant
+  // that kept the call but replaced the result with `true` survived the first
+  // version of this assertion, which is exactly the "wired but ignored" failure.
+  assert.match(
+    sync,
+    /const mayPause = mayPauseElement\(\{/,
+    'the guard result is not assigned to the decision',
+  );
+  const pauseBlock = sync.slice(sync.indexOf('const mayPause = mayPauseElement('));
+  assert.match(
+    pauseBlock,
+    /if \(mayPause && e && !e\.paused\) e\.pause\?\.\(\);/,
+    'the pause is not gated on the guard\'s answer',
+  )
+  assert.ok(
+    !/const mayPause = (true|false);/.test(sync),
+    'the guard was replaced with a constant',
+  );
+  // The shadow <audio> element that carries a broken video's sound is paused by
+  // the same loop, and needs the same guard. It has its own answer because it is
+  // a different element with its own paused state.
+  assert.match(sync, /const fallbackMayPause = mayPauseElement\(\{/, 'fallback audio has no guard');
+  assert.match(
+    sync,
+    /if \(fallbackMayPause && rec\.audioFallback && !rec\.audioFallback\.paused\)/,
+    'fallback audio is paused without asking the guard',
+  );
+  // And the cleanup loop must no longer pause by `activeIds` alone.
+  assert.ok(
+    !/if \(activeIds\.has\(id\)\) continue;\s*\n\s*const e = rec\.el as Partial<AudioEl>;\s*\n\s*if \(e && !e\.paused\) e\.pause\?\.\(\);/.test(sync),
+    'the old unguarded pause-everything loop is back',
+  );
+  // Pre-decoding: a warm target must be asked for a frame, not merely loaded.
+  assert.match(sync, /prerollVideoLoad\(/, 'warm targets are loaded but never given a frame to hold');
+  const preroll = src.indexOf('private prerollVideoLoad(');
+  assert.ok(preroll > 0, 'prerollVideoLoad is missing');
+  const prerollBody = src.slice(preroll, src.indexOf('private awaitFrameFor', preroll));
+  assert.match(prerollBody, /if \(!video\.paused\) return;/, 'preroll must never move a playing element');
+  assert.match(prerollBody, /readyState >= HAVE_ENOUGH_DATA/, 'preroll must not disturb an element that is already prepared');
+});
+await t('a stall cannot silence the edit — the hard stop checks for audio first', () => {
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const tick = src.indexOf('if (!this.exporting && this.videosAwaitingFrame().length)');
+  assert.ok(tick > 0, 'the wait branch moved — update this test');
+  const branch = src.slice(tick, tick + 1400);
+  assert.match(
+    branch,
+    /allActiveVideosCold\(\) && !this\.anyElementAudible\(\)/,
+    'the hard stop runs without checking whether anything is still audible',
+  );
+});
+await t('a clip being warmed for the next cut is NEVER paused', () => {
+  // The bug behind "it is always preparing the next video": the warm-up asked
+  // the browser to load the incoming clip, and then the per-frame cleanup
+  // paused it 30 times a second for the whole warm window (~90 pause() calls on
+  // a 3 s window). That fights the loader, and on a phone can stop the clip
+  // arriving at all.
+  const warm = new Set(['next-video']);
+  const active = new Set(['current-video']);
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'next-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    false,
+    'the clip being prepared must be left running',
+  );
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'idle-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    true,
+    'an unrelated idle clip is still paused, as it should be',
+  );
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'current-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    false,
+    'the clip on screen is never paused by the cleanup',
+  );
+  // Pausing something already paused is a no-op and must not be reported as a pause.
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'idle-video', activeMediaIds: active, warmMediaIds: warm, paused: true }),
+    false,
+  );
+});
+await t('warm targets reach PAST the next clip, and are capped', () => {
+  // One clip ahead was not enough: a cut two clips away still arrived cold.
+  const spans = [
+    { mediaId: 'a', start: 0 },
+    { mediaId: 'b', start: 2 },
+    { mediaId: 'c', start: 3 },
+    { mediaId: 'd', start: 9 },
+    { mediaId: 'e', start: 30 },
+  ];
+  const got = PB.warmTargets({ activeMediaIds: ['a'], spans, now: 1.2 });
+  assert.deepEqual(got, ['a', 'b', 'c'], 'everything within the window, in order');
+  // A clip far away is not worth pre-decoding, and neither is one already past.
+  assert.ok(!got.includes('d'), 'a clip 8 s away is too early to warm');
+  assert.ok(!got.includes('e'));
+  // Two separate caps, and they must be tested separately — the first draft of
+  // this assertion asked for limit 4 when the clips-ahead cap was already 3, so
+  // it could never have failed.
+  const montage = Array.from({ length: 10 }, (_, i) => ({ mediaId: `m${i}`, start: i * 0.2 }));
+  const byClips = PB.warmTargets({ activeMediaIds: [], spans: montage, now: 0 });
+  assert.equal(byClips.length, PB.WARM_AHEAD_CLIPS, 'capped by how many clips ahead');
+  const byMemory = PB.warmTargets({ activeMediaIds: [], spans: montage, now: 0, limit: 2 });
+  assert.equal(byMemory.length, 2, 'and capped by how many may be held at once');
+  // The active clip still counts against the memory cap, because it also holds a
+  // decoder — so a limit of 2 with one active means exactly one warm target.
+  const withActive = PB.warmTargets({ activeMediaIds: ['m0'], spans: montage, now: 0, limit: 2 });
+  assert.deepEqual(withActive, ['m0', 'm1'], 'the clip on screen comes first and counts');
+});
+await t('a seek knows whether it is cheap', () => {
+  // Watermark: seeking is the expensive part of a cut, and does not cost the same
+  // in every direction. Forward + near = cheap; backward or far = a fresh decode.
+  assert.deepEqual(PB.seekCost(1, 1.1), { forward: true, expensive: false, needed: false }, 'tiny correction: not even needed');
+  assert.equal(PB.seekCost(1, 1.5).needed, true, 'half a second of drift is corrected');
+  assert.equal(PB.seekCost(1, 1.5).expensive, false, 'a short forward hop is cheap');
+  assert.equal(PB.seekCost(4, 1).expensive, true, 'backwards always costs a re-decode');
+  assert.equal(PB.seekCost(4, 1).forward, false);
+  assert.equal(PB.seekCost(0, 6).expensive, true, 'a long forward jump also throws the buffer away');
+  assert.equal(PB.seekCost(Number.NaN, 1).needed, false, 'a corrupt position does not cause a seek');
+});
+await t('"Preparing video…" appears only when the wait is worth mentioning', () => {
+  // The badge used to appear on the first pending frame — i.e. on every cut — and
+  // pulled attention away from the edit. It now needs a wait a person notices.
+  assert.equal(PB.showPreparingBadge({ waitingSince: null, now: 1000, brokenAtPlayhead: false }), false, 'not waiting');
+  assert.equal(PB.showPreparingBadge({ waitingSince: 1000, now: 1001, brokenAtPlayhead: false }), false, '1 ms in');
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS - 1, brokenAtPlayhead: false }),
+    false,
+    'just under the delay',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS, brokenAtPlayhead: false }),
+    true,
+    'long enough to be a real wait',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 9000, brokenAtPlayhead: true }),
+    false,
+    'a broken clip already has its own warning; do not stack two',
+  );
+});
+await t('a stall may not tear down audio that is still running', () => {
+  // "and it goes silent": the hard stop paused every element, including the one
+  // whose sound the user was listening to, then waited holding a still frame.
+  const holdSome = PB.waitDecision({ needsFrame: true, anyVisibleFrame: false });
+  assert.equal(holdSome.hold, true, 'the clock still waits for the picture');
+  assert.equal(holdSome.hardStop, false, 'but it does not deserve a hard stop');
+  const nothing = PB.waitDecision({ needsFrame: false, anyVisibleFrame: false });
+  assert.equal(nothing.hardStop, true, 'with no picture AND no frame, a stop is fair');
+});
 await t('the opening-frame wait is only paid by a COLD clip', () => {
   // Paying 700 ms unconditionally is why Play on a live picture looked dead;
   // skipping it for a cold clip is what brought back the black opening.

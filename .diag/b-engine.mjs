@@ -5759,6 +5759,42 @@ var COLD_START_BUDGET_MS = 700;
 function playStartBudgetMs(hasOnlyWarmSources) {
   return hasOnlyWarmSources ? 0 : COLD_START_BUDGET_MS;
 }
+var WARM_AHEAD_SECONDS = 3;
+var WARM_AHEAD_CLIPS = 3;
+var HAVE_ENOUGH_DATA = 4;
+function warmTargets(a) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const id of a.activeMediaIds) add(id);
+  const ahead = a.spans.filter((s) => s.start > a.now && s.start - a.now <= WARM_AHEAD_SECONDS).sort((x, y) => x.start - y.start).slice(0, WARM_AHEAD_CLIPS);
+  for (const s of ahead) add(s.mediaId);
+  const limit = a.limit ?? 4;
+  return out.slice(0, Math.max(1, limit));
+}
+function mayPauseElement(input) {
+  if (input.paused) return false;
+  const active = input.activeMediaIds instanceof Set ? input.activeMediaIds : new Set(input.activeMediaIds);
+  const warm = input.warmMediaIds instanceof Set ? input.warmMediaIds : new Set(input.warmMediaIds);
+  if (active.has(input.mediaId)) return false;
+  if (warm.has(input.mediaId)) return false;
+  return true;
+}
+function seekCost(from, to, tolerance = 0.3) {
+  if (!Number.isFinite(from) || !Number.isFinite(to))
+    return { forward: false, expensive: true, needed: false };
+  const delta = to - from;
+  const needed = Math.abs(delta) > tolerance;
+  return {
+    forward: delta > 0,
+    expensive: delta < 0 || delta > 1.5,
+    needed
+  };
+}
 
 // src/mayocut/proxy.ts
 function sourceFor(consumer, originalUrl, proxyUrl) {
@@ -6419,6 +6455,14 @@ var Engine = class _Engine {
   vhsPattern = null;
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
   fxCanvas = null;
+  /**
+   * Media that are loading/pre-decoding for an upcoming cut.
+   *
+   * Kept as a field because TWO places need the same answer: the loader, and the
+   * cleanup loop that pauses idle elements. When only the loader knew, the
+   * cleanup loop paused exactly the element being prepared.
+   */
+  warmSet = /* @__PURE__ */ new Set();
   impulse = null;
   /**
    * Hit rectangles of the overlays drawn in the last draw() — canvas-space
@@ -7016,7 +7060,13 @@ var Engine = class _Engine {
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
-      el.currentTime = target;
+      const cost = seekCost(el.currentTime, target);
+      const fast = el;
+      if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
+        fast.fastSeek(target);
+      } else {
+        el.currentTime = target;
+      }
     } catch {
       rec.seeking = false;
       return;
@@ -7215,6 +7265,35 @@ var Engine = class _Engine {
    * caller uses this before starting playback, which is what stops the first
    * moments of a clip from being black.
    */
+  /**
+   * Ask an element to have a SPECIFIC frame ready, while it is still off screen.
+   *
+   * `requestVideoLoad` only starts the network fetch, so the browser buffers
+   * from the start of the file and the first seek at the cut is a cold one.
+   * Parking the element a frame inside the clip it is about to play means the
+   * decoder has already opened that GOP by the time the playhead arrives.
+   *
+   * Deliberately cheap and safe: only moves an element that is NOT playing and
+   * has not already got data for that position. It must never fight playback, so
+   * a warm target that is also on screen is left completely alone.
+   */
+  prerollVideoLoad(mediaId, to) {
+    const rec = this.els.get(mediaId);
+    if (!rec || rec.videoBroken || !(rec.el instanceof HTMLVideoElement)) return;
+    const video = rec.el;
+    if (!video.paused) return;
+    if (rec.seeking) return;
+    if (video.readyState >= HAVE_ENOUGH_DATA) return;
+    const target = Math.max(0, to);
+    if (!Number.isFinite(target)) return;
+    if (Math.abs(video.currentTime - target) < 0.1) return;
+    try {
+      const el = video;
+      if (typeof el.fastSeek === "function") el.fastSeek(target);
+      else video.currentTime = target;
+    } catch {
+    }
+  }
   awaitFrameFor(t, budgetMs = 700) {
     const comp = resolveComposition(this.project, t);
     const pending = [];
@@ -7266,7 +7345,7 @@ var Engine = class _Engine {
       if (!this.exporting && this.videosAwaitingFrame().length) {
         if (!this.buffering) {
           this.setBuffering(true);
-          if (this.allActiveVideosCold()) {
+          if (this.allActiveVideosCold() && !this.anyElementAudible()) {
             for (const [id, rec] of this.els) {
               const el = rec.el;
               if (el && !el.paused) el.pause?.();
@@ -7334,6 +7413,22 @@ var Engine = class _Engine {
    * catching up while another is happily showing a frame, and in that case
    * stopping the transport is the wrong call.
    */
+  /**
+   * Is anything currently making sound?
+   *
+   * Used to decide whether a stall is allowed to stop the world. Silencing a
+   * running soundtrack to wait for a picture is never the right trade.
+   */
+  anyElementAudible() {
+    for (const rec of this.els.values()) {
+      const el = rec.el;
+      if (el && !el.paused && (el.volume ?? 0) > 1e-3) return true;
+      const fb = rec.audioFallback;
+      if (fb && !fb.paused && (fb.volume ?? 0) > 1e-3) return true;
+      if (rec.bufSrc) return true;
+    }
+    return false;
+  }
   allActiveVideosCold() {
     const sample = sampleTimeline(this.project, this.t);
     const states = [];
@@ -7398,8 +7493,21 @@ var Engine = class _Engine {
     }
     const spans = mainSpans(this.project);
     const t = this.t;
-    const next = spans.find((s) => s.start > t && s.start - t <= 3);
-    if (next) this.requestVideoLoad(next.clip.mediaId);
+    const activeNow = /* @__PURE__ */ new Set();
+    for (const s of sampleTimeline(this.project, t).main) activeNow.add(s.clip.mediaId);
+    this.warmSet = new Set(
+      warmTargets({
+        activeMediaIds: [...activeNow],
+        spans: spans.map((s) => ({ mediaId: s.clip.mediaId, start: s.start })),
+        now: t
+      })
+    );
+    for (const id of this.warmSet) {
+      if (activeNow.has(id)) continue;
+      this.requestVideoLoad(id);
+      const span = spans.find((s) => s.clip.mediaId === id && s.start > t);
+      if (span) this.prerollVideoLoad(id, span.clip.in + 1 / 30);
+    }
     const activeIds = /* @__PURE__ */ new Set();
     const sample = sampleTimeline(this.project, t);
     for (const s of sample.main) {
@@ -7501,8 +7609,21 @@ var Engine = class _Engine {
     for (const [id, rec] of this.els) {
       if (activeIds.has(id)) continue;
       const e = rec.el;
-      if (e && !e.paused) e.pause?.();
-      if (rec.audioFallback && !rec.audioFallback.paused) rec.audioFallback.pause();
+      const mayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!e?.paused
+      });
+      if (mayPause && e && !e.paused) e.pause?.();
+      const fallbackMayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!rec.audioFallback?.paused
+      });
+      if (fallbackMayPause && rec.audioFallback && !rec.audioFallback.paused)
+        rec.audioFallback.pause();
     }
   }
   activeAudioEls() {

@@ -1493,6 +1493,54 @@ other that a 1-bit effect stays 1-bit. The first threshold was `> 4` and a
 mutant landed on `4.038` — passing a broken effect by a rounding error — so it
 was raised to 15, clear of both the real effects (30-110) and the fake (4).
 
+### Cuts that do not stop to prepare (Stage 17)
+
+"Preparing video…" appeared at every cut, stalled the edit and dropped the
+sound. Two of those were bugs, and one of them was fighting the other.
+
+**The load was being paused while it loaded.** Three seconds before a cut the
+engine started the incoming clip loading — and then the per-frame cleanup, which
+pauses everything not currently on screen, paused that same clip **30 times a
+second** for the whole warm window. Roughly 90 `pause()` calls on the element
+being prepared. It fought the decoder, and on a phone it could stop the clip
+arriving at all, so the cut had to wait for it _anyway_. The warm set and the
+pause decision are now the same set: `mayPauseElement()` answers "no" for any
+clip that is being prepared, and the engine's cleanup loop asks it instead of
+testing `activeIds` alone.
+
+**A stall was allowed to silence the edit.** The hard stop paused _every_
+element — including the one whose soundtrack the user was listening to — then
+held a still frame while it waited. Now the stop is the last resort and needs
+both conditions: no picture to hold **and** nothing audible to keep
+(`allActiveVideosCold() && !anyElementAudible()`).
+
+**Pre-decoding instead of mere loading.** `requestVideoLoad` only started the
+fetch, so the browser buffered from the start of the file and the first seek at
+the cut was cold. Warm targets are now parked a frame inside the clip they are
+about to play, via `prerollVideoLoad` — cheap `fastSeek` where available, never
+applied to a playing element, never re-applied to one that already has
+`HAVE_ENOUGH_DATA`.
+
+**Three clips ahead, not one.** One clip was not enough for a montage; a cut
+two clips away still arrived cold. Capped at three, and separately capped by how
+many decoders may be held at once, because each pre-decoded source costs memory
+on a phone.
+
+**Seeking stops overreacting.** A small forward hop is nearly free — the element
+already holds that data — so `seekCost()` classifies seeks and lets `seekEl` take
+the cheap keyframe path forwards instead of the full re-decode. Backwards and
+long seeks are still exact and still expensive; that is physics, not a bug.
+
+**The badge.** It appeared on the very first pending frame, which means on every
+cut, and pulled the eye away from the edit. It now waits `PREPARING_BADGE_DELAY_MS`
+(220 ms) and is quieter and smaller — so it only shows for a wait a person would
+actually notice. A clip that cannot be decoded already has its own warning, so
+the two never stack.
+
+What this does **not** fix: a backward seek, or a seek into a region the browser
+has not buffered, still needs a decode and cannot be instant. The difference is
+that it is now fast, silent, and honest instead of a stall with the sound cut.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

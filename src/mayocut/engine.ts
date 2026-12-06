@@ -57,11 +57,15 @@ import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
 import {
   blocksPlayback,
+  HAVE_ENOUGH_DATA,
+  mayPauseElement,
   overlaySharesMainVideo,
   playbackStartTime,
   playStartBudgetMs,
+  seekCost,
   shouldHardStop,
   shouldHoldLastFrame,
+  warmTargets,
   type VideoPlaybackState,
 } from "./playback";
 import { sourceFor } from "./proxy";
@@ -772,6 +776,14 @@ export class Engine {
   private vhsPattern: HTMLCanvasElement | null = null;
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
   private fxCanvas: HTMLCanvasElement | null = null;
+  /**
+   * Media that are loading/pre-decoding for an upcoming cut.
+   *
+   * Kept as a field because TWO places need the same answer: the loader, and the
+   * cleanup loop that pauses idle elements. When only the loader knew, the
+   * cleanup loop paused exactly the element being prepared.
+   */
+  private warmSet = new Set<string>();
   private impulse: AudioBuffer | null = null;
 
   /**
@@ -1504,7 +1516,19 @@ export class Engine {
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
-      el.currentTime = target;
+      // A small FORWARD jump is nearly free: the element already holds that
+      // data. `fastSeek` takes the nearest keyframe instead of decoding
+      // precisely, which is the difference between a cut that flows and one
+      // that stops to think. Only used when no drift correction will follow
+      // immediately, and only forwards — a backward fastSeek lands further off
+      // than the seek it replaced.
+      const cost = seekCost(el.currentTime, target);
+      const fast = el as HTMLVideoElement & { fastSeek?: (t: number) => void };
+      if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
+        fast.fastSeek(target);
+      } else {
+        el.currentTime = target;
+      }
     } catch {
       rec.seeking = false; /* not seekable yet — nothing in flight */
       return;
@@ -1715,6 +1739,41 @@ export class Engine {
    * caller uses this before starting playback, which is what stops the first
    * moments of a clip from being black.
    */
+  /**
+   * Ask an element to have a SPECIFIC frame ready, while it is still off screen.
+   *
+   * `requestVideoLoad` only starts the network fetch, so the browser buffers
+   * from the start of the file and the first seek at the cut is a cold one.
+   * Parking the element a frame inside the clip it is about to play means the
+   * decoder has already opened that GOP by the time the playhead arrives.
+   *
+   * Deliberately cheap and safe: only moves an element that is NOT playing and
+   * has not already got data for that position. It must never fight playback, so
+   * a warm target that is also on screen is left completely alone.
+   */
+  private prerollVideoLoad(mediaId: string, to: number) {
+    const rec = this.els.get(mediaId);
+    if (!rec || rec.videoBroken || !(rec.el instanceof HTMLVideoElement)) return;
+    const video = rec.el;
+    if (!video.paused) return; // never reposition something that is running
+    if (rec.seeking) return; // a seek is already in flight
+    if (video.readyState >= HAVE_ENOUGH_DATA) return; // already prepared
+    const target = Math.max(0, to);
+    if (!Number.isFinite(target)) return;
+    // Under a tenth of a second away is already the right frame.
+    if (Math.abs(video.currentTime - target) < 0.1) return;
+    try {
+      // `fastSeek` is the cheap path: nearest keyframe, no re-decode of the
+      // whole file. Where it is missing, a normal seek is still better aimed
+      // than nothing, and this only ever runs off screen.
+      const el = video as HTMLVideoElement & { fastSeek?: (t: number) => void };
+      if (typeof el.fastSeek === "function") el.fastSeek(target);
+      else video.currentTime = target;
+    } catch {
+      /* a browser that refuses an off-screen seek is not an error */
+    }
+  }
+
   private awaitFrameFor(t: number, budgetMs = 700): Promise<void> {
     const comp = resolveComposition(this.project, t);
     const pending: { el: HTMLVideoElement; src: number }[] = [];
@@ -1773,10 +1832,16 @@ export class Engine {
       if (!this.exporting && this.videosAwaitingFrame().length) {
         if (!this.buffering) {
           this.setBuffering(true);
-          if (this.allActiveVideosCold()) {
-            // Nothing on screen can render at all yet. Pause so the decoders get
-            // the whole budget, and so we do not play audio under a frozen
-            // picture. This is the only case that justifies a hard stop.
+          // A hard stop pauses every element, so the audio stops too. That was
+          // the "it goes silent" half of the report: a cut that needed a frame
+          // killed the sound the user was listening to, and held a still picture
+          // while it waited.
+          //
+          // It is now the last resort, and it can only happen when there is no
+          // picture to hold AND nothing audible to keep. If anything is still
+          // making sound, the picture holds its last frame and the audio runs
+          // on — which is what an NLE does and what a viewer expects.
+          if (this.allActiveVideosCold() && !this.anyElementAudible()) {
             for (const [id, rec] of this.els) {
               const el = rec.el as Partial<AudioEl>;
               if (el && !el.paused) el.pause?.();
@@ -1861,6 +1926,23 @@ export class Engine {
    * catching up while another is happily showing a frame, and in that case
    * stopping the transport is the wrong call.
    */
+  /**
+   * Is anything currently making sound?
+   *
+   * Used to decide whether a stall is allowed to stop the world. Silencing a
+   * running soundtrack to wait for a picture is never the right trade.
+   */
+  private anyElementAudible(): boolean {
+    for (const rec of this.els.values()) {
+      const el = rec.el as Partial<AudioEl>;
+      if (el && !el.paused && (el.volume ?? 0) > 0.001) return true;
+      const fb = rec.audioFallback as Partial<AudioEl> | undefined;
+      if (fb && !fb.paused && (fb.volume ?? 0) > 0.001) return true;
+      if (rec.bufSrc) return true;
+    }
+    return false;
+  }
+
   private allActiveVideosCold(): boolean {
     const sample = sampleTimeline(this.project, this.t);
     const states: VideoPlaybackState[] = [];
@@ -1934,10 +2016,27 @@ export class Engine {
     }
     const spans = mainSpans(this.project);
     const t = this.t;
-    // Warm the next source shortly before a cut instead of starting its
-    // decoder only after the playhead arrives there.
-    const next = spans.find((s) => s.start > t && s.start - t <= 3);
-    if (next) this.requestVideoLoad(next.clip.mediaId);
+    // Warm the sources around the next cuts, not just the next one, and tell
+    // each of them WHICH frame to hold ready. Loading a file is not enough: a
+    // browser buffers where it likes and then has to seek when the playhead
+    // arrives, which is the stall this whole path exists to avoid.
+    const activeNow = new Set<string>();
+    for (const s of sampleTimeline(this.project, t).main) activeNow.add(s.clip.mediaId);
+    this.warmSet = new Set(
+      warmTargets({
+        activeMediaIds: [...activeNow],
+        spans: spans.map((s) => ({ mediaId: s.clip.mediaId, start: s.start })),
+        now: t,
+      }),
+    );
+    for (const id of this.warmSet) {
+      if (activeNow.has(id)) continue;
+      this.requestVideoLoad(id);
+      // Ask for the frame just inside that clip, so the decoder is holding the
+      // right picture before the playhead gets there.
+      const span = spans.find((s) => s.clip.mediaId === id && s.start > t);
+      if (span) this.prerollVideoLoad(id, span.clip.in + 1 / 30);
+    }
     const activeIds = new Set<string>();
     const sample = sampleTimeline(this.project, t);
     for (const s of sample.main) {
@@ -2064,12 +2163,31 @@ export class Engine {
       }
     }
     this.syncFx();
-    // pause everything else
+    // Pause everything that is neither on screen nor being prepared.
+    //
+    // The warm guard is the bug fix: the incoming clip is outside the active set
+    // for the whole warm window, so this loop used to pause it on every frame —
+    // ~90 pause() calls on a 3 s window. That fights the loader, and on a phone
+    // it can stop the clip arriving at all, which showed up as "Preparing
+    // video…" with no sound at every cut.
     for (const [id, rec] of this.els) {
       if (activeIds.has(id)) continue;
       const e = rec.el as Partial<AudioEl>;
-      if (e && !e.paused) e.pause?.();
-      if (rec.audioFallback && !rec.audioFallback.paused) rec.audioFallback.pause();
+      const mayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!e?.paused,
+      });
+      if (mayPause && e && !e.paused) e.pause?.();
+      const fallbackMayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!rec.audioFallback?.paused,
+      });
+      if (fallbackMayPause && rec.audioFallback && !rec.audioFallback.paused)
+        rec.audioFallback.pause();
     }
   }
 
