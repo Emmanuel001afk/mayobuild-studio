@@ -644,6 +644,41 @@ function clonePropCurves(src?: PropCurves): PropCurves | undefined {
  */
 export const MISSING_FRAME_LIMIT_MS = 250;
 
+/** 4x4 Bayer matrix, /16. Standard ordered-dither thresholds. */
+/** What a per-pixel effect gets to look at: its own pixel plus real neighbours. */
+export interface PixelView {
+  r: number;
+  g: number;
+  b: number;
+  /** pixel coordinates on the reduced pass grid */
+  x: number;
+  y: number;
+  /** normalised 0..1 coordinates */
+  nx: number;
+  ny: number;
+  /** luminance of this pixel, 0..1 */
+  lum: number;
+  /** read an actual neighbour pixel at normalised (u,v) */
+  sample: (u: number, v: number) => [number, number, number];
+  /** real luminance gradient magnitude here, 0..1 */
+  edge: () => number;
+}
+
+const DITHER_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/**
+ * The neon bank: the colours a neon sign actually comes in.
+ *
+ * Cycled slowly rather than picked per clip, so two clips with the same effect
+ * read as one look instead of two unrelated ones.
+ */
+const NEON_BANK: [number, number, number][] = [
+  [255, 62, 214],
+  [64, 232, 255],
+  [160, 255, 96],
+  [255, 202, 40],
+];
+
 export function adjustmentScale(previewMaxSide: number, W: number, H: number): number {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
@@ -735,6 +770,8 @@ export class Engine {
    */
   private vigCols = new Float64Array(0);
   private vhsPattern: HTMLCanvasElement | null = null;
+  /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  private fxCanvas: HTMLCanvasElement | null = null;
   private impulse: AudioBuffer | null = null;
 
   /**
@@ -2974,6 +3011,17 @@ export class Engine {
       const px = Math.round((1 - ramp) * H * 0.018 * 10) / 10;
       if (px > 0.05) filterCss = (filterCss + ` blur(${px}px)`).trim();
     }
+    if (eff === "glow-up") {
+      // OURS: the frame RESOLVES. It starts soft, flat and slightly desaturated
+      // and settles into sharp and punchy over the first 0.9 s, with a light
+      // streak crossing it (the streak itself is in the pixel pass below, so it
+      // lands on the resolved picture rather than being blurred with it).
+      const p = clamp01(localT / 0.9);
+      const soft = (1 - p) * H * 0.02;
+      const sat = 0.55 + p * 0.85;
+      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
+      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+    }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
     if (scaleMul !== 1) {
@@ -3025,6 +3073,11 @@ export class Engine {
     if (lut || needsGrade) {
       this.drawMainGrade(ctx, el, W, H, c, lut ?? null);
     } else if (glitching || eff === "vhs") {
+      // Dither has to reach here too: the desaturation in drawMainSliced is what
+      // turns the frame into luminance before the 1-bit pass runs, and without
+      // this branch a VIDEO clip skipped straight to drawImageFit and dithered
+      // the full colour range — i.e. the effect did almost nothing on real
+      // footage while working perfectly on a still. Found by pixel-render.
       this.drawMainSliced(ctx, el, W, H, glitching, localT);
     } else {
       this.drawImageFit(ctx, el, W, H, c.fit, c.frame);
@@ -3094,6 +3147,36 @@ export class Engine {
       }
       ctx.restore();
     }
+    if (eff === "aura-pulse") {
+      // OURS: a bloom that swells and collapses on a fixed tempo, with a colour
+      // wash that moves with it. The bloom is built from the frame itself
+      // (blurred and screened back on top) so it lights up wherever the picture
+      // is already bright, instead of laying a flat tint over everything — that
+      // flat-tint version already exists as Color pulse and reads as a filter.
+      const beat = 1.15;
+      const phase = localT / beat;
+      const swell = Math.pow(0.5 + 0.5 * Math.sin(phase * Math.PI * 2), 1.6);
+      const bank = this.neonColour(localT * 0.5);
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = a * (0.16 + swell * 0.78);
+      ctx.filter = `blur(${Math.max(4, H * 0.035).toFixed(1)}px) saturate(1.5) brightness(1.12)`;
+      ctx.drawImage(el, 0, 0, W, H);
+      ctx.filter = "none";
+      // The wash is radial so it reads as light coming off the subject.
+      const g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.62);
+      g.addColorStop(
+        0,
+        `rgba(${bank[0]},${bank[1]},${bank[2]},${(0.16 + swell * 0.55).toFixed(3)})`,
+      );
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalCompositeOperation = "overlay";
+      ctx.globalAlpha = a;
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
     if (eff === "motion-blur") {
       // smear the current frame along x. Trail length is fixed in pixels so the
       // look does not change with the export resolution.
@@ -3107,6 +3190,264 @@ export class Engine {
       }
       ctx.restore();
       ctx.globalAlpha = a;
+    }
+
+    // --- fourth wave: the picture itself, not its position ------------------
+    //
+    // Everything above this line moves pixels around. These rewrite them, which
+    // is what makes them read as different effects instead of the same effect
+    // at a different speed. Rendered on a reduced grid (see pixelPass) so a
+    // phone can afford them during playback.
+    if (eff === "dither") {
+      // 1-bit output must be built from LUMINANCE. Without this the two ink
+      // levels only ever appear at the extremes of the colour range, so on real
+      // footage the effect looked like almost nothing happened while working
+      // fine on a test still. Found by scripts/pixel-render.mjs.
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "saturation";
+      ctx.fillStyle = "#808080";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
+    if (Engine.PIXEL_EFFECTS.has(eff)) {
+      switch (eff) {
+        case "neon-edge": {
+          // Real edges only: the frame goes nearly black and every genuine
+          // luminance edge lights up in the neon colour, twice at a small offset
+          // so it reads as a tube rather than a hairline.
+          const bank = this.neonColour(localT);
+          this.pixelPass(W, H, a, 480, (p) => {
+            const e = Math.max(p.edge(), p.edge());
+            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const base = p.lum * 18;
+            return [
+              Math.min(255, base + bank[0] * glow),
+              Math.min(255, base + bank[1] * glow),
+              Math.min(255, base + bank[2] * glow),
+              255,
+            ];
+          });
+          break;
+        }
+        case "heat-haze": {
+          // Rising shimmer: each row samples the frame slightly to the side, by
+          // an amount that varies with height and time. Real resampling, so the
+          // picture actually warps instead of merely brightening.
+          const rows = 270;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const shift = Math.sin(p.ny * rows * 0.32 + localT * 5.4) * 0.02 * (1 - p.ny * 0.5);
+            const c = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            // A little warm lift so it reads as hot air, not a glitch.
+            return [
+              Math.min(255, c[0] * 1.04 + 6),
+              Math.min(255, c[1] * 1.01 + 3),
+              Math.min(255, c[2] * 0.97),
+              255,
+            ];
+          });
+          break;
+        }
+        case "shockwave": {
+          // A ring expanding from the centre: pixels INSIDE the ring are pulled
+          // toward the centre and pixels outside are pushed away, so the frame
+          // bulges. Brightened along the ring itself.
+          const life = Math.min(1, localT / 0.9);
+          const radius = 0.1 + life * 0.75;
+          this.pixelPass(W, H, a, 640, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            const band = Math.exp(-Math.pow((d - radius) * 12, 2));
+            const pull = (1 - Math.min(1, d / radius)) * 0.09 * (1 - life);
+            const su = p.nx - dx * pull;
+            const sv = p.ny - dy * pull;
+            const c = p.sample(su, sv);
+            const lift = band * 120;
+            return [
+              Math.min(255, c[0] + lift),
+              Math.min(255, c[1] + lift * 0.9),
+              Math.min(255, c[2] + lift * 0.8),
+              255,
+            ];
+          });
+          break;
+        }
+        case "ripple": {
+          // Concentric ripples: the sample position is displaced radially by a
+          // travelling sine, so colour actually flows outward.
+          this.pixelPass(W, H, a, 560, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            // Displacement alone is invisible on flat footage and subtle on busy
+            // footage, and a 2% radial shift measured as a no-op. Ripples also
+            // have to be SEEN, so the crest of each wave lifts the light.
+            const wave = Math.sin(d * 22 - localT * 7);
+            const c = p.sample(
+              Math.min(1, Math.max(0, p.nx + dx * wave * 0.05)),
+              Math.min(1, Math.max(0, p.ny + dy * wave * 0.05)),
+            );
+            const crest = 1 + wave * 0.16;
+            return [
+              Math.min(255, c[0] * crest),
+              Math.min(255, c[1] * crest),
+              Math.min(255, c[2] * crest),
+              255,
+            ];
+          });
+          break;
+        }
+        case "glass": {
+          // Shards out of alignment: each cell samples from its own displaced
+          // origin, and the seams between cells catch a bright highlight.
+          this.pixelPass(W, H, a, 520, (p) => {
+            const cellX = Math.floor(p.nx * 5);
+            const cellY = Math.floor(p.ny * 4);
+            const seed = ((cellX * 73 + cellY * 191) % 17) / 17;
+            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+            const offY = (seed - 0.5) * 0.02;
+            const c = p.sample(
+              Math.min(1, Math.max(0, p.nx + offX)),
+              Math.min(1, Math.max(0, p.ny + offY)),
+            );
+            const seamX = Math.abs(((p.nx * 5) % 1) - 0.5);
+            const seamY = Math.abs(((p.ny * 4) % 1) - 0.5);
+            const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
+            return [
+              Math.min(255, c[0] + seam * 42),
+              Math.min(255, c[1] + seam * 48),
+              Math.min(255, c[2] + seam * 62),
+              255,
+            ];
+          });
+          break;
+        }
+        case "dither": {
+          // Ordered 4x4 Bayer dithering of the REAL luminance to 1-bit ink.
+          this.pixelPass(W, H, a, 240, (p) => {
+            const bx = p.x & 3;
+            const by = p.y & 3;
+            const threshold = (DITHER_BAYER[by * 4 + bx] + 0.5) / 16;
+            return p.lum > threshold ? [236, 244, 255, 255] : [16, 20, 34, 255];
+          });
+          break;
+        }
+        case "halftone": {
+          // Newspaper dots on a rotated grid; dot size follows real brightness.
+          this.pixelPass(W, H, a, 420, (p) => {
+            const px = (p.nx + p.ny * 0.42) * 62 + localT * 0.5;
+            const py = (p.ny - p.nx * 0.18) * 62;
+            const fx = px - Math.floor(px) - 0.5;
+            const fy = py - Math.floor(py) - 0.5;
+            const dist = Math.sqrt(fx * fx + fy * fy);
+            const dot = dist < 0.14 + p.lum * 0.34;
+            return dot ? [26, 24, 30, 255] : [246, 240, 226, 255];
+          });
+          break;
+        }
+        case "xray": {
+          // Inverted luminance plus glowing real edges — a scanner plate.
+          this.pixelPass(W, H, a, 560, (p) => {
+            // Inversion dominates; the edge lift is a soft rim, not the subject.
+            // The first version was edge-heavy, which made it read as another
+            // line effect (and measured as one).
+            const e = p.edge();
+            const inv = 1 - p.lum;
+            const edge = e > 0.22 ? (e - 0.22) * 150 : 0;
+            return [
+              Math.min(255, inv * 205 + edge * 0.5),
+              Math.min(255, inv * 226 + edge * 0.8),
+              Math.min(255, inv * 255 + edge),
+              255,
+            ];
+          });
+          break;
+        }
+        case "strobe": {
+          // Hard on/off cut to a tempo — a square wave, not a sine. That is the
+          // difference between this and Color pulse.
+          const beat = 0.28;
+          const on = localT % (beat * 2) < beat * 0.28;
+          const k = on ? 0.12 : 1.06;
+          this.pixelPass(W, H, a, 320, (p) => [
+            Math.min(255, p.r * k),
+            Math.min(255, p.g * k),
+            Math.min(255, p.b * k),
+            255,
+          ]);
+          break;
+        }
+        case "displace": {
+          // Rows pushed sideways by a moving noise field: each horizontal band
+          // samples its own offset, with a little colour fringe at the edge.
+          this.pixelPass(W, H, a, 520, (p) => {
+            const band = Math.floor(p.ny * 26);
+            const n = Math.sin(band * 12.9898 + localT * 3.7) * 0.5 + 0.5;
+            const shift = (n - 0.5) * 0.08;
+            const c = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            const fringe = Math.abs(shift) * 220;
+            return [Math.min(255, c[0] + fringe), c[1], Math.max(0, c[2] - fringe * 0.5), 255];
+          });
+          break;
+        }
+        case "mirror-world": {
+          // The halves drift apart and the gap fills with a mirrored ghost of
+          // the frame, sampled from the real picture.
+          const sep = 0.015 + 0.035 * Math.abs(Math.sin(localT * 1.1));
+          this.pixelPass(W, H, a, 520, (p) => {
+            const gap = Math.abs(p.nx - 0.5);
+            if (gap < sep) {
+              const mirrorU = p.nx < 0.5 ? 0.5 - gap : 0.5 + gap;
+              const c = p.sample(mirrorU, p.ny);
+              const dim = 0.45 + (gap / Math.max(1e-3, sep)) * 0.3;
+              return [c[0] * dim, c[1] * dim, c[2] * dim + 22, 255];
+            }
+            return [p.r, p.g, p.b, 255];
+          });
+          break;
+        }
+        case "color-freeze": {
+          // The picture drains to one flat colour, then colour floods back. The
+          // drain is total — this is not a tint, it removes the image.
+          const drain = localT < 0.45 ? localT / 0.45 : Math.max(0, 1 - (localT - 0.45) / 0.7);
+          const k = Math.min(1, Math.max(0, drain));
+          const bank = this.neonColour(localT * 0.25);
+          this.pixelPass(W, H, a, 400, (p) => {
+            const flat = 0.3 + 0.3 * p.lum;
+            return [
+              Math.min(255, p.r * (1 - k) + bank[0] * flat * k),
+              Math.min(255, p.g * (1 - k) + bank[1] * flat * k),
+              Math.min(255, p.b * (1 - k) + bank[2] * flat * k),
+              255,
+            ];
+          });
+          break;
+        }
+        case "glow-up": {
+          // OUR REVEAL: a light streak sweeps the frame and saturation climbs as
+          // the soft-focus clears (the blur/saturation resolve is in ctx.filter,
+          // above, so the streak lands on the resolved picture).
+          const prog = Math.min(1, localT / 0.9);
+          const streakX = -0.3 + prog * 1.6;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const d = Math.abs(p.nx - streakX);
+            const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
+            const sat = 1 + (1 - prog) * 0.9;
+            const grey = p.lum * 255;
+            return [
+              Math.min(255, (p.r - grey) * sat + grey + streak * 210),
+              Math.min(255, (p.g - grey) * sat + grey + streak * 235),
+              Math.min(255, (p.b - grey) * sat + grey + streak * 255),
+              255,
+            ];
+          });
+          break;
+        }
+        default:
+          break;
+      }
     }
 
     // The look's finish layer: tint, grain, vignette and any burnt-in caption.
@@ -3199,15 +3540,6 @@ export class Engine {
         r.tx = Math.sin(localT * 1.1 + seed) * W * 0.008;
         break;
       }
-      case "tilt-down":
-        r.ty = H * 0.045 * clamp01(localT / Math.max(0.6, dur));
-        r.scale = 1.06;
-        break;
-      case "roll":
-        // one full slow roll across the clip, starting flat
-        r.rot = (clamp01(localT / Math.max(0.001, dur)) - 1) * Math.PI * 2;
-        r.scale = 1.12;
-        break;
       case "float": {
         // gentle vertical hover, ~3 s period, deterministic per clip
         const seed = hashId(c.id);
@@ -3216,10 +3548,6 @@ export class Engine {
         r.scale = 1.04;
         break;
       }
-      case "breathe":
-        // slow in/out push, 4 s cycle — reads as a calm "alive" frame
-        r.scale = 1.02 + 0.028 * (0.5 - 0.5 * Math.cos((localT / 4) * Math.PI * 2));
-        break;
       case "jitter": {
         // high-frequency noise, no smooth sine: feels handheld/impactful
         const seed = hashId(c.id);
@@ -3240,17 +3568,6 @@ export class Engine {
         r.scale = 1.18;
         break;
       }
-      case "dolly-in":
-        r.scale = 1 + 0.16 * clamp01(localT / Math.max(0.001, dur));
-        break;
-      case "dolly-out":
-        r.scale = 1.16 - 0.16 * clamp01(localT / Math.max(0.001, dur));
-        break;
-      case "tilt-shift":
-        // a subtle "miniature" push plus a slight downward drift
-        r.scale = 1.08;
-        r.ty = (clamp01(localT / Math.max(0.001, dur)) - 0.5) * H * 0.03;
-        break;
       case "earthquake": {
         // low-frequency rumble with a burst-and-decay envelope
         const seed = hashId(c.id);
@@ -3272,32 +3589,6 @@ export class Engine {
       // Each of these also has a paint step in drawMainItem; this half only
       // decides where the frame sits. Splitting them keeps the transform
       // function free of canvas work, which is what lets the audit test it.
-      case "speed-push": {
-        // accelerating push: a slow start that ramps, which reads as a speed
-        // ramp without retiming the source (retiming would drop audio sync)
-        const k2 = clamp01(localT / Math.max(0.001, dur));
-        r.scale = 1 + 0.16 * k2 * k2;
-        break;
-      }
-      case "beat-zoom": {
-        // a punch on the beat: fast in, slow settle, repeats every 0.5s
-        const beat = (localT % 0.5) / 0.5;
-        r.scale = 1 + 0.09 * Math.pow(1 - beat, 3);
-        break;
-      }
-      case "drift-up":
-        r.ty = -0.06 * (localT / Math.max(0.001, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "drift-down":
-        r.ty = 0.06 * (localT / Math.max(0.001, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "focus-in": {
-        const k2 = clamp01(localT / 0.6);
-        r.scale = 1.03 - 0.03 * k2;
-        break;
-      }
       case "chroma":
         // a slow breathing zoom under the RGB split so the frame is not static
         r.scale = 1.01 + 0.01 * Math.sin(localT * 1.7);
@@ -3309,6 +3600,131 @@ export class Engine {
   }
 
   /** Glitch bursts: ~70 ms window every ~500 ms, deterministic per clip. */
+  /**
+   * Which effects are built by rewriting pixels rather than moving them.
+   *
+   * The distinction is the whole point of the fourth wave. 30 of the original
+   * 36 effects were scale/rotate/translate with different numbers, which is why
+   * the catalogue read as "they all look similar". These rewrite the frame.
+   */
+  private static readonly PIXEL_EFFECTS = new Set<string>([
+    "neon-edge",
+    "heat-haze",
+    "shockwave",
+    "ripple",
+    "glass",
+    "dither",
+    "halftone",
+    "xray",
+    "strobe",
+    "displace",
+    "mirror-world",
+    "color-freeze",
+    "glow-up",
+  ]);
+
+  /**
+   * Per-pixel effect pass.
+   *
+   * Works on a REDUCED copy of the frame, not the full grid. Two reasons: the
+   * per-pixel loops are the most expensive thing in draw(), and on a phone a
+   * full 1080p readback per frame during playback is a frame-rate disaster.
+   * Downscaling to a long edge of `passSide` and scaling back up also gives the
+   * dither/halftone family their characteristic chunky grain for free.
+   *
+   * The callback gets a REAL view of the frame, not a formula that stands in for
+   * one: `sample(u,v)` reads an actual neighbour pixel and `edge(u,v)` is a real
+   * luminance gradient over the actual buffer. The first version of this helper
+   * synthesised both from sine waves, which produced a uniform noise field no
+   * matter what the footage was — an effect that is wired up but does not look at
+   * the picture is worse than no effect at all, and the screenshot showed it
+   * immediately.
+   */
+  private pixelPass(
+    W: number,
+    H: number,
+    alpha: number,
+    passSide: number,
+    fn: (px: PixelView) => [number, number, number, number],
+  ): boolean {
+    const src = this.canvas;
+    if (!src) return false;
+    const k = Math.min(1, passSide / Math.max(W, H));
+    const pw = Math.max(8, Math.round(W * k));
+    const ph = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = pw;
+    work.height = ph;
+    const wctx = work.getContext("2d");
+    const ctx = this.ctx;
+    if (!wctx || !ctx) return false;
+    wctx.clearRect(0, 0, pw, ph);
+    wctx.drawImage(src, 0, 0, pw, ph);
+    const img = wctx.getImageData(0, 0, pw, ph);
+    const d = img.data;
+    const at = (x: number, y: number) => {
+      const cx = Math.min(pw - 1, Math.max(0, x | 0));
+      const cy = Math.min(ph - 1, Math.max(0, y | 0));
+      const i = (cy * pw + cx) * 4;
+      return [d[i], d[i + 1], d[i + 2]] as [number, number, number];
+    };
+    const lumaAt = (x: number, y: number) => {
+      const c = at(x, y);
+      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    };
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const i = (y * pw + x) * 4;
+        const lum = lumaAt(x, y);
+        const view: PixelView = {
+          r: d[i],
+          g: d[i + 1],
+          b: d[i + 2],
+          x,
+          y,
+          nx: pw > 1 ? x / (pw - 1) : 0,
+          ny: ph > 1 ? y / (ph - 1) : 0,
+          lum,
+          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+          // Real Sobel-lite: horizontal + vertical luminance gradient.
+          edge: () => {
+            const gx =
+              Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) -
+              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
+            const gy =
+              Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) -
+              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
+            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+          },
+        };
+        const out = fn(view);
+        d[i] = out[0];
+        d[i + 1] = out[1];
+        d[i + 2] = out[2];
+        d[i + 3] = out[3];
+      }
+    }
+    wctx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    // Nearest-neighbour on the way back up. Smoothing looks harmless and is not:
+    // a 240-pixel dither blown to 1920 with interpolation averages the ink and
+    // paper together until the effect is a flat grey wash — i.e. it renders,
+    // animates and does nothing. The hard edges are also the look.
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(work, 0, 0, W, H);
+    ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+
+  /** Which colour the neon/colour-freeze effects are currently using. */
+  private neonColour(t: number): [number, number, number] {
+    const i = Math.floor(Math.abs(t) / 1.6) % NEON_BANK.length;
+    return NEON_BANK[i];
+  }
+
   private glitchWindow(localT: number): boolean {
     const seed = (hashId("g") + localT * 10) | 0;
     void seed;

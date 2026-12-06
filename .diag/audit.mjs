@@ -709,12 +709,56 @@ await t("soft wipe: feathered edge is strictly wider than a hard cut", () => {
 });
 
 console.log("types.ts — effect and text-anim breadth");
-await t("effect catalogue has 12+ new entries with families", () => {
+await t("effect catalogue keeps breadth and every entry has a family", () => {
   const ids = T.EFFECTS.map((e) => e.id);
   assert.ok(ids.length >= 28, `only ${ids.length} effects`);
   for (const e of T.EFFECTS) assert.ok(T.EFFECT_FAMILY[e.id], `${e.id} has no family`);
-  for (const id of ["orbit", "earthquake", "whip-left", "dolly-in", "jitter", "roll"])
+  // Note: "dolly-in" and "roll" used to be asserted here. They are GONE on
+  // purpose — measured as the same motion as "zoom-out" and "spin"
+  // (scripts/effect-diversity.mjs). Asserting their presence would have locked
+  // the duplicates in.
+  for (const id of ["orbit", "earthquake", "whip-left", "jitter"])
     assert.ok(ids.includes(id), `missing ${id}`);
+});
+await t("the measured duplicates are gone from every catalogue", () => {
+  // These 12 moved the picture in the same way as another entry: "roll" was
+  // "spin" at a different rate, "tilt-down" was "drift-down", and so on. They
+  // were replaced one-for-one, not simply deleted.
+  const REMOVED = [
+    "tilt-down",
+    "drift-down",
+    "dolly-out",
+    "roll",
+    "breathe",
+    "speed-push",
+    "tilt-shift",
+    "focus-in",
+    "beat-zoom",
+    "dolly-in",
+    "drift-up",
+  ];
+  const ids = T.EFFECTS.map((e) => e.id);
+  const listed = new Set(ids);
+  for (const id of REMOVED) {
+    assert.ok(!listed.has(id), `${id} is back in the catalogue`);
+    assert.equal(T.EFFECT_FAMILY[id], undefined, `${id} still has a family`);
+  }
+});
+await t("every replacement exists, is named, and is in a family", () => {
+  const REPLACEMENTS = [
+    "color-freeze", "neon-edge", "heat-haze", "shockwave", "ripple", "glass",
+    "dither", "halftone", "xray", "strobe", "displace", "mirror-world",
+  ];
+  const OURS = ["hype-ramp", "aura-pulse", "glow-up"];
+  const ids = T.EFFECTS.map((e) => e.id);
+  for (const id of [...REPLACEMENTS, ...OURS]) {
+    assert.ok(ids.includes(id), `missing ${id}`);
+    const entry = T.EFFECTS.find((e) => e.id === id);
+    assert.ok(entry.name && entry.name.length > 2, `${id} has no usable name`);
+    assert.ok(T.EFFECT_FAMILY[id], `${id} has no family`);
+  }
+  // The replacements really are replacements: the catalogue did not shrink.
+  assert.ok(ids.length - 1 >= 36, `catalogue shrank to ${ids.length - 1} real effects`);
 });
 await t("effect families are all populated", () => {
   const fams = new Set(T.EFFECTS.map((e) => T.EFFECT_FAMILY[e.id]));
@@ -3083,12 +3127,26 @@ await t('every effect id has a family and either a transform or a paint step', (
   const stop = after.indexOf('\n  private ');
   const transformBody = stop > 0 ? after.slice(0, stop) : after;
   const paintBody = src.slice(src.indexOf('drawMainItem('));
+  // Cases declared inside the per-pixel effect switch.
+  const pixelStart = src.indexOf('if (Engine.PIXEL_EFFECTS.has(eff))');
+  const pixelEnd = src.indexOf('// The look\'s finish layer', pixelStart);
+  const pixelBody = pixelStart > 0 ? src.slice(pixelStart, pixelEnd) : '';
+  const PIXEL_CASES = new Set(
+    [...pixelBody.matchAll(/case "([a-z-]+)":/g)].map((m) => m[1]),
+  );
   const orphans = [];
   for (const ef of T.EFFECTS) {
     if (ef.id === 'none') continue;
     const inTransform = transformBody.includes(`case "${ef.id}"`) || transformBody.includes(`case '${ef.id}'`);
-    const inPaint = paintBody.includes(`eff === "${ef.id}"`);
-    if (!inTransform && !inPaint) orphans.push(ef.id);
+    // Three ways an effect can be implemented now: a transform case, a named
+    // paint step, or a case inside the per-pixel pass (the fourth wave). The
+    // pixel pass is a switch on `eff`, so its cases count the same way.
+    const inPaint = paintBody.includes(`eff === "${ef.id}"`) || paintBody.includes(`eff === '${ef.id}'`);
+    const inPixel = PIXEL_CASES.has(ef.id);
+    // A speed-warp effect (Hype ramp) is implemented in types.ts as a curve, not
+    // in the draw path at all — checking only engine.ts would call it orphaned.
+    const inCurve = T.effectSpeedCurve({ id: 'x', mediaId: 'm', in: 0, out: 4, speed: 1, reverse: false, effect: ef.id }) !== null;
+    if (!inTransform && !inPaint && !inPixel && !inCurve) orphans.push(ef.id);
   }
   assert.equal(orphans.length, 0, 'effects with no implementation: ' + orphans.join(', '));
 });
@@ -3192,7 +3250,15 @@ await t('every effect has a family and a display name', () => {
   assert.equal(T.EFFECTS.length, Object.keys(T.EFFECT_FAMILY).length, 'an effect is in one list but not the other');
 });
 await t('the named effects creators search for exist', () => {
-  for (const id of ['motion-blur', 'glow', 'chroma', 'light-rays', 'speed-push', 'beat-zoom', 'focus-in']) {
+  // "speed-push", "beat-zoom" and "focus-in" were removed on purpose: they were
+  // measured to be the same motion as existing entries (see the duplicate test
+  // below). What creators actually search for is still here — a speed ramp, a
+  // zoom punch and a focus pull are replaced by Hype ramp, Shockwave and Glow-up,
+  // which do those jobs with a real mechanism instead of another rescaled zoom.
+  for (const id of ['motion-blur', 'glow', 'chroma', 'light-rays']) {
+    assert.ok(T.EFFECTS.some((e2) => e2.id === id), `${id} missing from EFFECTS`);
+  }
+  for (const id of ['hype-ramp', 'shockwave', 'glow-up']) {
     assert.ok(T.EFFECTS.some((e2) => e2.id === id), `${id} missing from EFFECTS`);
   }
 });

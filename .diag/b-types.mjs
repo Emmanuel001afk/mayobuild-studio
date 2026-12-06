@@ -285,16 +285,10 @@ var EFFECTS = [
   { id: "kenburns", name: "Ken Burns (slow drift)" },
   { id: "pulse-color", name: "Color pulse" },
   { id: "sway", name: "Sway" },
-  { id: "tilt-down", name: "Tilt down" },
-  { id: "roll", name: "Roll" },
   { id: "float", name: "Float" },
-  { id: "breathe", name: "Breathe" },
   { id: "jitter", name: "Jitter" },
   { id: "whip-left", name: "Whip pan left" },
   { id: "whip-right", name: "Whip pan right" },
-  { id: "dolly-in", name: "Dolly in" },
-  { id: "dolly-out", name: "Dolly out" },
-  { id: "tilt-shift", name: "Tilt shift" },
   { id: "earthquake", name: "Earthquake" },
   { id: "orbit", name: "Orbit" },
   // --- third wave --------------------------------------------------------
@@ -302,11 +296,23 @@ var EFFECTS = [
   { id: "glow", name: "Glow" },
   { id: "chroma", name: "Chromatic" },
   { id: "light-rays", name: "Light rays" },
-  { id: "speed-push", name: "Speed push" },
-  { id: "drift-up", name: "Drift up" },
-  { id: "drift-down", name: "Drift down" },
-  { id: "beat-zoom", name: "Beat zoom" },
-  { id: "focus-in", name: "Focus in" }
+  // --- fourth wave: replacements for the duplicates ----------------------
+  { id: "color-freeze", name: "Color freeze" },
+  { id: "neon-edge", name: "Neon edge" },
+  { id: "heat-haze", name: "Heat haze" },
+  { id: "shockwave", name: "Shockwave" },
+  { id: "ripple", name: "Ripple" },
+  { id: "glass", name: "Glass shards" },
+  { id: "dither", name: "Dither" },
+  { id: "halftone", name: "Halftone" },
+  { id: "xray", name: "X-ray" },
+  { id: "strobe", name: "Strobe" },
+  { id: "displace", name: "Displace" },
+  { id: "mirror-world", name: "Mirror world" },
+  // --- ours --------------------------------------------------------------
+  { id: "hype-ramp", name: "Hype ramp" },
+  { id: "aura-pulse", name: "Aura pulse" },
+  { id: "glow-up", name: "Glow-up" }
 ];
 var EFFECT_FAMILY = {
   none: "camera",
@@ -316,36 +322,42 @@ var EFFECT_FAMILY = {
   spin: "camera",
   glitch: "retro",
   "flash-in": "impact",
-  "blur-in": "camera",
+  "blur-in": "motion",
   vhs: "retro",
   "zoom-out": "camera",
-  "pan-left": "camera",
-  "pan-right": "camera",
-  "tilt-up": "camera",
+  "pan-left": "motion",
+  "pan-right": "motion",
+  "tilt-up": "motion",
   kenburns: "camera",
-  "pulse-color": "retro",
+  "pulse-color": "motion",
   sway: "motion",
-  "tilt-down": "camera",
-  roll: "camera",
   float: "motion",
-  breathe: "motion",
-  jitter: "impact",
-  "whip-left": "camera",
-  "whip-right": "camera",
-  "dolly-in": "camera",
-  "dolly-out": "camera",
-  "tilt-shift": "retro",
+  jitter: "motion",
+  "whip-left": "motion",
+  "whip-right": "motion",
   earthquake: "impact",
   orbit: "camera",
   "motion-blur": "motion",
   glow: "retro",
   chroma: "retro",
   "light-rays": "retro",
-  "speed-push": "camera",
-  "drift-up": "motion",
-  "drift-down": "motion",
-  "beat-zoom": "impact",
-  "focus-in": "camera"
+  // replacements: the texture family, where the picture itself changes
+  "color-freeze": "impact",
+  "neon-edge": "retro",
+  "heat-haze": "motion",
+  shockwave: "impact",
+  ripple: "motion",
+  glass: "impact",
+  dither: "retro",
+  halftone: "retro",
+  xray: "retro",
+  strobe: "impact",
+  displace: "motion",
+  "mirror-world": "motion",
+  // ours
+  "hype-ramp": "impact",
+  "aura-pulse": "retro",
+  "glow-up": "camera"
 };
 var TEXT_ANIMS = [
   { id: "none", name: "None" },
@@ -683,7 +695,7 @@ function newProject(name, aspect) {
 }
 var clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 function speedCurveOf(c) {
-  const raw = c.curve;
+  const raw = effectSpeedCurve(c) ?? c.curve;
   if (!raw || raw.length < 2) return null;
   const pts = raw.filter((p) => Number.isFinite(p.at) && Number.isFinite(p.v)).map((p) => ({ at: clamp(p.at, 0, 1), v: clamp(p.v, 0.05, 16) })).sort((a, b) => a.at - b.at);
   if (pts.length < 2) return null;
@@ -775,6 +787,17 @@ function timeForDistance(c, L, x) {
     t += Math.abs(k) < 1e-9 ? w / g.a : w / (g.b - g.a) * Math.log(g.b / g.a);
   }
   return t;
+}
+var HYPE_RAMP_CURVE = [
+  { at: 0, v: 1 },
+  { at: 0.16, v: 0.55 },
+  { at: 0.34, v: 1.15 },
+  { at: 0.58, v: 3.4 },
+  { at: 0.86, v: 1.35 },
+  { at: 1, v: 1 }
+];
+function effectSpeedCurve(c) {
+  return c.effect === "hype-ramp" ? HYPE_RAMP_CURVE : null;
 }
 function mainClipDuration(c) {
   const srcIn = Number.isFinite(c.in) ? c.in : 0;
@@ -896,6 +919,7 @@ export {
   EFFECTS,
   EFFECT_FAMILY,
   FONTS,
+  HYPE_RAMP_CURVE,
   SPEED_PRESETS,
   TEXT_ANIMS,
   TEXT_ANIM_FAMILY,
@@ -903,6 +927,7 @@ export {
   TRANSITIONS,
   TRANSITION_FAMILY,
   aspectRatio,
+  effectSpeedCurve,
   emptyTracks,
   fontCss,
   freezeClipFrom,

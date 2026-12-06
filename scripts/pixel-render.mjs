@@ -660,6 +660,181 @@ await t("a fresh engine with no curves is unchanged by all of this", async () =>
   );
 });
 
+// ================= stage 16: the effect catalogue is not one effect =========
+//
+// The complaint was "the effects look similar". A source regex cannot judge
+// that, and neither can a name. These render the real catalogue through the real
+// draw() and assert on what comes out.
+
+const EFFECT_SHOTS = [
+  "neon-edge",
+  "heat-haze",
+  "shockwave",
+  "ripple",
+  "glass",
+  "dither",
+  "halftone",
+  "xray",
+  "strobe",
+  "displace",
+  "mirror-world",
+  "color-freeze",
+  "aura-pulse",
+  "glow-up",
+];
+
+/** A colour vector sampled over the WHOLE frame, not one row. */
+function frameVector(r) {
+  const out = [];
+  const w = r.ctx.canvas.width;
+  const h = r.ctx.canvas.height;
+  for (let y = 20; y < h; y += 37) {
+    for (let x = 20; x < w; x += 37) {
+      const d = r.ctx.getImageData(x, y, 1, 1).data;
+      out.push(d[0], d[1], d[2]);
+    }
+  }
+  return out;
+}
+
+/** Mean absolute per-channel difference between two frame vectors. */
+function meanAbsDiff(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+  return s / a.length;
+}
+
+/** Mean luminance over a sparse grid. */
+function meanOf(ctx) {
+  let sum = 0;
+  let n = 0;
+  const w = ctx.canvas.width;
+  const h = ctx.canvas.height;
+  for (let y = 8; y < h; y += 23) {
+    for (let x = 8; x < w; x += 23) {
+      const d = ctx.getImageData(x, y, 1, 1).data;
+      sum += 0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2];
+      n++;
+    }
+  }
+  return sum / n;
+}
+
+await t("a pixel effect CHANGES the frame — none of them is a no-op", async () => {
+  // Sampled across the clip, not at one instant: Glow-up is a REVEAL, so by
+  // 1.1 s it has deliberately finished and is the identity. Judging it at that
+  // moment called a correct effect a no-op. The honest rule is that every
+  // effect must visibly change the frame somewhere in its own window.
+  const TIMES = [0.15, 0.5, 1.1, 1.9];
+  const base = {};
+  for (const at of TIMES) base[at] = frameVector(await render({ at }));
+  for (const effect of EFFECT_SHOTS) {
+    let best = 0;
+    let bestAt = 0;
+    for (const at of TIMES) {
+      const v = frameVector(await render({ clip: { effect }, at }));
+      const d = meanAbsDiff(v, base[at]);
+      if (d > best) {
+        best = d;
+        bestAt = at;
+      }
+    }
+    assert.ok(
+      best > 3,
+      `${effect} never changed the frame (best ${best.toFixed(1)} at ${bestAt}s)`,
+    );
+  }
+});
+
+await t("1-bit effects stay 1-bit — the upscale must not interpolate them away", async () => {
+  // Leaving image smoothing on looked harmless and quietly destroyed the look:
+  // a 240-pixel dither blown up to 1920 averages ink and paper into dozens of
+  // blended greys, so the effect still renders and no longer looks dithered.
+  // The napi-rs canvas here is Skia, like Chrome, so this is the same resample
+  // the app does.
+  for (const effect of ["dither", "halftone"]) {
+    const r = await render({ clip: { effect }, at: 1.1 });
+    const counts = new Map();
+    const w = r.ctx.canvas.width;
+    const h = r.ctx.canvas.height;
+    let n = 0;
+    for (let y = 20; y < h; y += 41) {
+      for (let x = 20; x < w; x += 41) {
+        const d = r.ctx.getImageData(x, y, 1, 1).data;
+        const key = `${d[0]},${d[1]},${d[2]}`;
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        n++;
+      }
+    }
+    const sorted = [...counts.values()].sort((a, b) => b - a);
+    const topTwo = (sorted[0] + (sorted[1] ?? 0)) / n;
+    assert.ok(
+      topTwo > 0.85,
+      `${effect} produced ${counts.size} shades; two ink levels should dominate (got ${(topTwo * 100).toFixed(0)}%)`,
+    );
+  }
+});
+
+await t("the pixel effects look at the PICTURE, not at a formula", async () => {
+  // The assertion for a bug that actually shipped: the first per-pixel pass
+  // synthesised its "edge" from sine waves, so Neon edge painted the same noise
+  // field over any footage. It rendered, it animated, and it was wrong. Two
+  // DIFFERENT sources must therefore produce different frames.
+  const TIMES = [0.15, 0.5, 1.1];
+  for (const effect of ["neon-edge", "xray", "halftone", "dither", "heat-haze"]) {
+    let moved = 0;
+    for (const at of TIMES) {
+      const a = await render({ clip: { effect }, at, source: () => corners() });
+      const b = await render({ clip: { effect }, at });
+      moved = Math.max(moved, meanAbsDiff(frameVector(a), frameVector(b)));
+    }
+    // Real effects separate the two sources by 30-110; a formula-driven one by
+    // ~4. The first threshold was EXACTLY 4 and a mutant landed on 4.038, so the
+    // test passed a broken effect by a rounding error. 15 sits clear of both.
+    assert.ok(
+      moved > 15,
+      `${effect} renders nearly the same thing over two different sources (${moved.toFixed(1)})`,
+    );
+  }
+});
+
+await t("Hype ramp is a real TIME warp, not a zoom pretending to be one", async () => {
+  const base = { id: "c1", mediaId: "img1", in: 0, out: 4, speed: 1, reverse: false };
+  const plain = T.mainClipDuration(base);
+  const hype = T.mainClipDuration({ ...base, effect: "hype-ramp" });
+  assert.ok(hype < plain * 0.95, `the clip must get shorter on the timeline (${plain} -> ${hype})`);
+  // Through the wind-up, source time must LAG timeline time; through the hit it
+  // must OVERTAKE it. A zoom does neither.
+  const lag = T.mainSrcAt({ ...base, effect: "hype-ramp" }, 1.0);
+  assert.ok(lag < 0.86, `wind-up should hold the source back, got ${lag.toFixed(2)}s at 1.0s`);
+  const surge = T.mainSrcAt({ ...base, effect: "hype-ramp" }, 2.5);
+  assert.ok(surge > 2.8, `the hit should surge past, got ${surge.toFixed(2)}s at 2.5s`);
+  // And it must still land: the whole source segment is consumed, no more.
+  assert.ok(Math.abs(T.mainSrcAt({ ...base, effect: "hype-ramp" }, hype) - 4) < 0.02);
+});
+
+await t("Hype ramp's warp reaches the sound and the export, not just the preview", async () => {
+  // It is a curve in types.ts, which is the SAME source of truth the element
+  // playback rate and the offline export read. That is the whole reason it is
+  // built this way: a visually-faked speed ramp would desync from the audio.
+  const clip = {
+    id: "c1",
+    mediaId: "m",
+    in: 0,
+    out: 4,
+    speed: 1,
+    reverse: false,
+    effect: "hype-ramp",
+  };
+  const curve = T.speedCurveOf(clip);
+  assert.ok(curve && curve.length >= 2, "no curve for hype-ramp");
+  assert.equal(T.speedCurveOf({ ...clip, effect: "none" }), null, "other effects must not warp");
+  const mid = T.mainPlaybackRate(clip, 2.0);
+  assert.ok(mid > 1.5, `the media element must actually speed up, got ${mid}x`);
+  const early = T.mainPlaybackRate(clip, 1.0);
+  assert.ok(early < 0.95, `and slow down for the wind-up, got ${early}x`);
+});
+
 // --- report -----------------------------------------------------------------
 const pad = (s, n) => String(s).padEnd(n);
 for (const [status, name, msg] of results) {

@@ -161,7 +161,7 @@ var FONTS = FONT_CATALOGUE.map(
 );
 var clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 function speedCurveOf(c) {
-  const raw = c.curve;
+  const raw = effectSpeedCurve(c) ?? c.curve;
   if (!raw || raw.length < 2) return null;
   const pts = raw.filter((p) => Number.isFinite(p.at) && Number.isFinite(p.v)).map((p) => ({ at: clamp(p.at, 0, 1), v: clamp(p.v, 0.05, 16) })).sort((a, b) => a.at - b.at);
   if (pts.length < 2) return null;
@@ -253,6 +253,17 @@ function timeForDistance(c, L, x) {
     t += Math.abs(k) < 1e-9 ? w / g.a : w / (g.b - g.a) * Math.log(g.b / g.a);
   }
   return t;
+}
+var HYPE_RAMP_CURVE = [
+  { at: 0, v: 1 },
+  { at: 0.16, v: 0.55 },
+  { at: 0.34, v: 1.15 },
+  { at: 0.58, v: 3.4 },
+  { at: 0.86, v: 1.35 },
+  { at: 1, v: 1 }
+];
+function effectSpeedCurve(c) {
+  return c.effect === "hype-ramp" ? HYPE_RAMP_CURVE : null;
 }
 function mainClipDuration(c) {
   const srcIn = Number.isFinite(c.in) ? c.in : 0;

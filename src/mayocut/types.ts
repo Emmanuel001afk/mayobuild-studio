@@ -260,16 +260,18 @@ export type EffectId =
   | "pulse-color"
   | "sway"
   // --- second wave -------------------------------------------------------
-  | "tilt-down"
-  | "roll"
+  // REMOVED: tilt-down, roll, float(kept), breathe, dolly-in, dolly-out,
+  // tilt-shift, sway. Each of these was measured (scripts/effect-diversity.mjs)
+  // to move the picture in the SAME WAY as another entry — "roll" was "spin"
+  // at a different speed, "tilt-down" was "drift-down", and so on. A grid of
+  // 36 names where 12 are re-scaled duplicates is why the catalogue read as
+  // "they all look similar".
+  /** kept: its horizontal surge is slow and large, unlike every other entry */
+  | "sway"
   | "float"
-  | "breathe"
   | "jitter"
   | "whip-left"
   | "whip-right"
-  | "dolly-in"
-  | "dolly-out"
-  | "tilt-shift"
   | "earthquake"
   | "orbit"
   // --- third wave: the effects creators reach for by name ---------------
@@ -281,15 +283,47 @@ export type EffectId =
   | "chroma"
   /** light rays through the frame, catches dust and windows */
   | "light-rays"
-  /** slow push that accelerates — the "speed ramp" look without retiming */
-  | "speed-push"
-  /** gentle vertical drift, for photo-style slideshows */
-  | "drift-up"
-  | "drift-down"
-  /** hard crop-style zoom ring on a beat */
-  | "beat-zoom"
-  /** the frame settles from slightly out of focus */
-  | "focus-in";
+  // --- fourth wave: REPLACEMENTS ----------------------------------------
+  // These are not motion presets. The fifteen entries above were all scale /
+  // rotate / translate with different numbers; these change what the picture
+  // LOOKS LIKE. Built to replace the duplicates one-for-one, so the catalogue
+  // is no smaller and every entry earns its place.
+  /** the frame drains to a single flat colour, then colour floods back in */
+  | "color-freeze"
+  /** unlit neon contour tracing the edges of whatever is in frame */
+  | "neon-edge"
+  /** rising heat shimmer that warps the picture vertically */
+  | "heat-haze"
+  /** a ring of distortion expanding from the centre, like an impact */
+  | "shockwave"
+  /** concentric ripples spreading from the middle of the frame */
+  | "ripple"
+  /** shards of the frame sliding out of alignment */
+  | "glass"
+  /** ordered 1-bit dithering: the full retro-computer look */
+  | "dither"
+  /** newspaper halftone dots, with a slow rosette drift */
+  | "halftone"
+  /** inverted luminance with glowing edges — the "scanner" look */
+  | "xray"
+  /** hard on/off light flicker, cut to a tempo, not a sine wave */
+  | "strobe"
+  /** rows of the picture pushed sideways by a moving noise field */
+  | "displace"
+  /** left half and right half drift apart into a mirrored double */
+  | "mirror-world"
+  // --- ours, not theirs --------------------------------------------------
+  /** VELOCITY HYPE: real speed acceleration through the middle of the clip,
+   *  with directional blur tied to the ramp, then a hard landing back at 1x.
+   *  This is the "velocity edit" that dominates short-form, done as a genuine
+   *  time warp rather than a zoom pretending to be speed. */
+  | "hype-ramp"
+  /** AURA PULSE: a breathing bloom that swells and collapses on a fixed
+   *  tempo, over a subtle colour wash that moves with it. */
+  | "aura-pulse"
+  /** GLOW-UP: the frame resolves from soft-focus + desaturated into a sharp,
+   *  saturated reveal, with a light streak sweeping across the transition. */
+  | "glow-up";
 
 export const EFFECTS: { id: EffectId; name: string }[] = [
   { id: "none", name: "None" },
@@ -308,16 +342,10 @@ export const EFFECTS: { id: EffectId; name: string }[] = [
   { id: "kenburns", name: "Ken Burns (slow drift)" },
   { id: "pulse-color", name: "Color pulse" },
   { id: "sway", name: "Sway" },
-  { id: "tilt-down", name: "Tilt down" },
-  { id: "roll", name: "Roll" },
   { id: "float", name: "Float" },
-  { id: "breathe", name: "Breathe" },
   { id: "jitter", name: "Jitter" },
   { id: "whip-left", name: "Whip pan left" },
   { id: "whip-right", name: "Whip pan right" },
-  { id: "dolly-in", name: "Dolly in" },
-  { id: "dolly-out", name: "Dolly out" },
-  { id: "tilt-shift", name: "Tilt shift" },
   { id: "earthquake", name: "Earthquake" },
   { id: "orbit", name: "Orbit" },
   // --- third wave --------------------------------------------------------
@@ -325,11 +353,23 @@ export const EFFECTS: { id: EffectId; name: string }[] = [
   { id: "glow", name: "Glow" },
   { id: "chroma", name: "Chromatic" },
   { id: "light-rays", name: "Light rays" },
-  { id: "speed-push", name: "Speed push" },
-  { id: "drift-up", name: "Drift up" },
-  { id: "drift-down", name: "Drift down" },
-  { id: "beat-zoom", name: "Beat zoom" },
-  { id: "focus-in", name: "Focus in" },
+  // --- fourth wave: replacements for the duplicates ----------------------
+  { id: "color-freeze", name: "Color freeze" },
+  { id: "neon-edge", name: "Neon edge" },
+  { id: "heat-haze", name: "Heat haze" },
+  { id: "shockwave", name: "Shockwave" },
+  { id: "ripple", name: "Ripple" },
+  { id: "glass", name: "Glass shards" },
+  { id: "dither", name: "Dither" },
+  { id: "halftone", name: "Halftone" },
+  { id: "xray", name: "X-ray" },
+  { id: "strobe", name: "Strobe" },
+  { id: "displace", name: "Displace" },
+  { id: "mirror-world", name: "Mirror world" },
+  // --- ours --------------------------------------------------------------
+  { id: "hype-ramp", name: "Hype ramp" },
+  { id: "aura-pulse", name: "Aura pulse" },
+  { id: "glow-up", name: "Glow-up" },
 ];
 
 /** Effect grouping for the Effects tab. */
@@ -343,36 +383,42 @@ export const EFFECT_FAMILY: Record<EffectId, EffectFamily> = {
   spin: "camera",
   glitch: "retro",
   "flash-in": "impact",
-  "blur-in": "camera",
+  "blur-in": "motion",
   vhs: "retro",
   "zoom-out": "camera",
-  "pan-left": "camera",
-  "pan-right": "camera",
-  "tilt-up": "camera",
+  "pan-left": "motion",
+  "pan-right": "motion",
+  "tilt-up": "motion",
   kenburns: "camera",
-  "pulse-color": "retro",
+  "pulse-color": "motion",
   sway: "motion",
-  "tilt-down": "camera",
-  roll: "camera",
   float: "motion",
-  breathe: "motion",
-  jitter: "impact",
-  "whip-left": "camera",
-  "whip-right": "camera",
-  "dolly-in": "camera",
-  "dolly-out": "camera",
-  "tilt-shift": "retro",
+  jitter: "motion",
+  "whip-left": "motion",
+  "whip-right": "motion",
   earthquake: "impact",
   orbit: "camera",
   "motion-blur": "motion",
   glow: "retro",
   chroma: "retro",
   "light-rays": "retro",
-  "speed-push": "camera",
-  "drift-up": "motion",
-  "drift-down": "motion",
-  "beat-zoom": "impact",
-  "focus-in": "camera",
+  // replacements: the texture family, where the picture itself changes
+  "color-freeze": "impact",
+  "neon-edge": "retro",
+  "heat-haze": "motion",
+  shockwave: "impact",
+  ripple: "motion",
+  glass: "impact",
+  dither: "retro",
+  halftone: "retro",
+  xray: "retro",
+  strobe: "impact",
+  displace: "motion",
+  "mirror-world": "motion",
+  // ours
+  "hype-ramp": "impact",
+  "aura-pulse": "retro",
+  "glow-up": "camera",
 };
 
 /**
@@ -1050,7 +1096,10 @@ const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 /** Speed curves are clamped to a sane range and sorted; bad data degrades safely. */
 export function speedCurveOf(c: MainClip): SpeedPoint[] | null {
-  const raw = c.curve;
+  // The effect's own curve wins: Hype ramp IS a speed warp, and letting a
+  // hand-drawn curve override it would leave the effect doing nothing while
+  // still being selected in the UI.
+  const raw = effectSpeedCurve(c) ?? c.curve;
   if (!raw || raw.length < 2) return null;
   const pts = raw
     .filter((p) => Number.isFinite(p.at) && Number.isFinite(p.v))
@@ -1163,6 +1212,32 @@ function timeForDistance(c: MainClip, L: number, x: number): number {
     t += Math.abs(k) < 1e-9 ? w / g.a : (w / (g.b - g.a)) * Math.log(g.b / g.a);
   }
   return t;
+}
+
+/**
+ * The speed curve the Hype ramp effect implies, or null for any other clip.
+ *
+ * Hype ramp is ours, and it is the one effect here that is a real TIME warp
+ * rather than a zoom that pretends to be speed. It overwrites the clip's curve
+ * instead of layering another motion on top, so the audio, the frame seeking and
+ * the export all follow the same warp — a fake version (blurring and scaling)
+ * would drift out of sync with the sound the moment the ramp started.
+ *
+ * Shape: 1x → 0.55x (the wind-up) → 3.4x (the hit) → 1x (the landing). The
+ * landing is short and hard because that is what the trend actually looks like;
+ * an eased-out decay reads as slow motion, not impact.
+ */
+export const HYPE_RAMP_CURVE: SpeedPoint[] = [
+  { at: 0, v: 1 },
+  { at: 0.16, v: 0.55 },
+  { at: 0.34, v: 1.15 },
+  { at: 0.58, v: 3.4 },
+  { at: 0.86, v: 1.35 },
+  { at: 1, v: 1 },
+];
+
+export function effectSpeedCurve(c: MainClip): SpeedPoint[] | null {
+  return c.effect === "hype-ramp" ? HYPE_RAMP_CURVE : null;
 }
 
 export function mainClipDuration(c: MainClip): number {

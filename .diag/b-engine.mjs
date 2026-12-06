@@ -4177,7 +4177,7 @@ function uid(prefix = "id") {
 }
 var clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 function speedCurveOf(c) {
-  const raw = c.curve;
+  const raw = effectSpeedCurve(c) ?? c.curve;
   if (!raw || raw.length < 2) return null;
   const pts = raw.filter((p) => Number.isFinite(p.at) && Number.isFinite(p.v)).map((p) => ({ at: clamp(p.at, 0, 1), v: clamp(p.v, 0.05, 16) })).sort((a, b) => a.at - b.at);
   if (pts.length < 2) return null;
@@ -4269,6 +4269,17 @@ function timeForDistance(c, L, x) {
     t += Math.abs(k) < 1e-9 ? w / g.a : w / (g.b - g.a) * Math.log(g.b / g.a);
   }
   return t;
+}
+var HYPE_RAMP_CURVE = [
+  { at: 0, v: 1 },
+  { at: 0.16, v: 0.55 },
+  { at: 0.34, v: 1.15 },
+  { at: 0.58, v: 3.4 },
+  { at: 0.86, v: 1.35 },
+  { at: 1, v: 1 }
+];
+function effectSpeedCurve(c) {
+  return c.effect === "hype-ramp" ? HYPE_RAMP_CURVE : null;
 }
 function mainClipDuration(c) {
   const srcIn = Number.isFinite(c.in) ? c.in : 0;
@@ -6333,6 +6344,13 @@ function clonePropCurves(src) {
   return Object.keys(out).length ? out : void 0;
 }
 var MISSING_FRAME_LIMIT_MS = 250;
+var DITHER_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+var NEON_BANK = [
+  [255, 62, 214],
+  [64, 232, 255],
+  [160, 255, 96],
+  [255, 202, 40]
+];
 function adjustmentScale(previewMaxSide, W, H) {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
@@ -6342,7 +6360,7 @@ function gradeScale(previewMaxSide, W, H, heavy) {
   const base = Math.min(1, previewMaxSide / Math.max(1, W, H));
   return heavy ? base * 0.6 : base;
 }
-var Engine = class {
+var Engine = class _Engine {
   project;
   media = /* @__PURE__ */ new Map();
   els = /* @__PURE__ */ new Map();
@@ -6399,6 +6417,8 @@ var Engine = class {
    */
   vigCols = new Float64Array(0);
   vhsPattern = null;
+  /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  fxCanvas = null;
   impulse = null;
   /**
    * Hit rectangles of the overlays drawn in the last draw() — canvas-space
@@ -8221,6 +8241,13 @@ var Engine = class {
       const px = Math.round((1 - ramp) * H * 0.018 * 10) / 10;
       if (px > 0.05) filterCss = (filterCss + ` blur(${px}px)`).trim();
     }
+    if (eff === "glow-up") {
+      const p = clamp014(localT / 0.9);
+      const soft = (1 - p) * H * 0.02;
+      const sat = 0.55 + p * 0.85;
+      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
+      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+    }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
     if (scaleMul !== 1) {
@@ -8323,6 +8350,30 @@ var Engine = class {
       }
       ctx.restore();
     }
+    if (eff === "aura-pulse") {
+      const beat = 1.15;
+      const phase = localT / beat;
+      const swell = Math.pow(0.5 + 0.5 * Math.sin(phase * Math.PI * 2), 1.6);
+      const bank = this.neonColour(localT * 0.5);
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = a * (0.16 + swell * 0.78);
+      ctx.filter = `blur(${Math.max(4, H * 0.035).toFixed(1)}px) saturate(1.5) brightness(1.12)`;
+      ctx.drawImage(el, 0, 0, W, H);
+      ctx.filter = "none";
+      const g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.62);
+      g.addColorStop(
+        0,
+        `rgba(${bank[0]},${bank[1]},${bank[2]},${(0.16 + swell * 0.55).toFixed(3)})`
+      );
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalCompositeOperation = "overlay";
+      ctx.globalAlpha = a;
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
     if (eff === "motion-blur") {
       const trail = Math.max(2, Math.round(W * 0.02));
       ctx.save();
@@ -8334,6 +8385,219 @@ var Engine = class {
       }
       ctx.restore();
       ctx.globalAlpha = a;
+    }
+    if (eff === "dither") {
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "saturation";
+      ctx.fillStyle = "#808080";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
+    if (_Engine.PIXEL_EFFECTS.has(eff)) {
+      switch (eff) {
+        case "neon-edge": {
+          const bank = this.neonColour(localT);
+          this.pixelPass(W, H, a, 480, (p) => {
+            const e = Math.max(p.edge(), p.edge());
+            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const base = p.lum * 18;
+            return [
+              Math.min(255, base + bank[0] * glow),
+              Math.min(255, base + bank[1] * glow),
+              Math.min(255, base + bank[2] * glow),
+              255
+            ];
+          });
+          break;
+        }
+        case "heat-haze": {
+          const rows = 270;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const shift = Math.sin(p.ny * rows * 0.32 + localT * 5.4) * 0.02 * (1 - p.ny * 0.5);
+            const c2 = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            return [
+              Math.min(255, c2[0] * 1.04 + 6),
+              Math.min(255, c2[1] * 1.01 + 3),
+              Math.min(255, c2[2] * 0.97),
+              255
+            ];
+          });
+          break;
+        }
+        case "shockwave": {
+          const life = Math.min(1, localT / 0.9);
+          const radius = 0.1 + life * 0.75;
+          this.pixelPass(W, H, a, 640, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            const band = Math.exp(-Math.pow((d - radius) * 12, 2));
+            const pull = (1 - Math.min(1, d / radius)) * 0.09 * (1 - life);
+            const su = p.nx - dx * pull;
+            const sv = p.ny - dy * pull;
+            const c2 = p.sample(su, sv);
+            const lift = band * 120;
+            return [
+              Math.min(255, c2[0] + lift),
+              Math.min(255, c2[1] + lift * 0.9),
+              Math.min(255, c2[2] + lift * 0.8),
+              255
+            ];
+          });
+          break;
+        }
+        case "ripple": {
+          this.pixelPass(W, H, a, 560, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            const wave = Math.sin(d * 22 - localT * 7);
+            const c2 = p.sample(
+              Math.min(1, Math.max(0, p.nx + dx * wave * 0.05)),
+              Math.min(1, Math.max(0, p.ny + dy * wave * 0.05))
+            );
+            const crest = 1 + wave * 0.16;
+            return [
+              Math.min(255, c2[0] * crest),
+              Math.min(255, c2[1] * crest),
+              Math.min(255, c2[2] * crest),
+              255
+            ];
+          });
+          break;
+        }
+        case "glass": {
+          this.pixelPass(W, H, a, 520, (p) => {
+            const cellX = Math.floor(p.nx * 5);
+            const cellY = Math.floor(p.ny * 4);
+            const seed = (cellX * 73 + cellY * 191) % 17 / 17;
+            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+            const offY = (seed - 0.5) * 0.02;
+            const c2 = p.sample(
+              Math.min(1, Math.max(0, p.nx + offX)),
+              Math.min(1, Math.max(0, p.ny + offY))
+            );
+            const seamX = Math.abs(p.nx * 5 % 1 - 0.5);
+            const seamY = Math.abs(p.ny * 4 % 1 - 0.5);
+            const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
+            return [
+              Math.min(255, c2[0] + seam * 42),
+              Math.min(255, c2[1] + seam * 48),
+              Math.min(255, c2[2] + seam * 62),
+              255
+            ];
+          });
+          break;
+        }
+        case "dither": {
+          this.pixelPass(W, H, a, 240, (p) => {
+            const bx = p.x & 3;
+            const by = p.y & 3;
+            const threshold = (DITHER_BAYER[by * 4 + bx] + 0.5) / 16;
+            return p.lum > threshold ? [236, 244, 255, 255] : [16, 20, 34, 255];
+          });
+          break;
+        }
+        case "halftone": {
+          this.pixelPass(W, H, a, 420, (p) => {
+            const px = (p.nx + p.ny * 0.42) * 62 + localT * 0.5;
+            const py = (p.ny - p.nx * 0.18) * 62;
+            const fx = px - Math.floor(px) - 0.5;
+            const fy = py - Math.floor(py) - 0.5;
+            const dist = Math.sqrt(fx * fx + fy * fy);
+            const dot = dist < 0.14 + p.lum * 0.34;
+            return dot ? [26, 24, 30, 255] : [246, 240, 226, 255];
+          });
+          break;
+        }
+        case "xray": {
+          this.pixelPass(W, H, a, 560, (p) => {
+            const e = p.edge();
+            const inv = 1 - p.lum;
+            const edge = e > 0.22 ? (e - 0.22) * 150 : 0;
+            return [
+              Math.min(255, inv * 205 + edge * 0.5),
+              Math.min(255, inv * 226 + edge * 0.8),
+              Math.min(255, inv * 255 + edge),
+              255
+            ];
+          });
+          break;
+        }
+        case "strobe": {
+          const beat = 0.28;
+          const on = localT % (beat * 2) < beat * 0.28;
+          const k = on ? 0.12 : 1.06;
+          this.pixelPass(W, H, a, 320, (p) => [
+            Math.min(255, p.r * k),
+            Math.min(255, p.g * k),
+            Math.min(255, p.b * k),
+            255
+          ]);
+          break;
+        }
+        case "displace": {
+          this.pixelPass(W, H, a, 520, (p) => {
+            const band = Math.floor(p.ny * 26);
+            const n2 = Math.sin(band * 12.9898 + localT * 3.7) * 0.5 + 0.5;
+            const shift = (n2 - 0.5) * 0.08;
+            const c2 = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            const fringe = Math.abs(shift) * 220;
+            return [Math.min(255, c2[0] + fringe), c2[1], Math.max(0, c2[2] - fringe * 0.5), 255];
+          });
+          break;
+        }
+        case "mirror-world": {
+          const sep = 0.015 + 0.035 * Math.abs(Math.sin(localT * 1.1));
+          this.pixelPass(W, H, a, 520, (p) => {
+            const gap = Math.abs(p.nx - 0.5);
+            if (gap < sep) {
+              const mirrorU = p.nx < 0.5 ? 0.5 - gap : 0.5 + gap;
+              const c2 = p.sample(mirrorU, p.ny);
+              const dim = 0.45 + gap / Math.max(1e-3, sep) * 0.3;
+              return [c2[0] * dim, c2[1] * dim, c2[2] * dim + 22, 255];
+            }
+            return [p.r, p.g, p.b, 255];
+          });
+          break;
+        }
+        case "color-freeze": {
+          const drain = localT < 0.45 ? localT / 0.45 : Math.max(0, 1 - (localT - 0.45) / 0.7);
+          const k = Math.min(1, Math.max(0, drain));
+          const bank = this.neonColour(localT * 0.25);
+          this.pixelPass(W, H, a, 400, (p) => {
+            const flat = 0.3 + 0.3 * p.lum;
+            return [
+              Math.min(255, p.r * (1 - k) + bank[0] * flat * k),
+              Math.min(255, p.g * (1 - k) + bank[1] * flat * k),
+              Math.min(255, p.b * (1 - k) + bank[2] * flat * k),
+              255
+            ];
+          });
+          break;
+        }
+        case "glow-up": {
+          const prog = Math.min(1, localT / 0.9);
+          const streakX = -0.3 + prog * 1.6;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const d = Math.abs(p.nx - streakX);
+            const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
+            const sat = 1 + (1 - prog) * 0.9;
+            const grey = p.lum * 255;
+            return [
+              Math.min(255, (p.r - grey) * sat + grey + streak * 210),
+              Math.min(255, (p.g - grey) * sat + grey + streak * 235),
+              Math.min(255, (p.b - grey) * sat + grey + streak * 255),
+              255
+            ];
+          });
+          break;
+        }
+        default:
+          break;
+      }
     }
     const finish = finishFor(c.filter);
     if (finish) paintFinish(ctx, finish, W, H, a);
@@ -8411,14 +8675,6 @@ var Engine = class {
         r.tx = Math.sin(localT * 1.1 + seed) * W * 8e-3;
         break;
       }
-      case "tilt-down":
-        r.ty = H * 0.045 * clamp014(localT / Math.max(0.6, dur));
-        r.scale = 1.06;
-        break;
-      case "roll":
-        r.rot = (clamp014(localT / Math.max(1e-3, dur)) - 1) * Math.PI * 2;
-        r.scale = 1.12;
-        break;
       case "float": {
         const seed = hashId(c.id);
         r.ty = Math.sin(localT * 2.1 + seed) * H * 0.012;
@@ -8426,9 +8682,6 @@ var Engine = class {
         r.scale = 1.04;
         break;
       }
-      case "breathe":
-        r.scale = 1.02 + 0.028 * (0.5 - 0.5 * Math.cos(localT / 4 * Math.PI * 2));
-        break;
       case "jitter": {
         const seed = hashId(c.id);
         const n2 = (a) => Math.sin(localT * a + seed) * Math.sin(localT * (a * 0.37) + seed * 3);
@@ -8446,16 +8699,6 @@ var Engine = class {
         r.scale = 1.18;
         break;
       }
-      case "dolly-in":
-        r.scale = 1 + 0.16 * clamp014(localT / Math.max(1e-3, dur));
-        break;
-      case "dolly-out":
-        r.scale = 1.16 - 0.16 * clamp014(localT / Math.max(1e-3, dur));
-        break;
-      case "tilt-shift":
-        r.scale = 1.08;
-        r.ty = (clamp014(localT / Math.max(1e-3, dur)) - 0.5) * H * 0.03;
-        break;
       case "earthquake": {
         const seed = hashId(c.id);
         const env = Math.exp(-(localT % 1.6 / 0.9));
@@ -8475,29 +8718,6 @@ var Engine = class {
       // Each of these also has a paint step in drawMainItem; this half only
       // decides where the frame sits. Splitting them keeps the transform
       // function free of canvas work, which is what lets the audit test it.
-      case "speed-push": {
-        const k2 = clamp014(localT / Math.max(1e-3, dur));
-        r.scale = 1 + 0.16 * k2 * k2;
-        break;
-      }
-      case "beat-zoom": {
-        const beat = localT % 0.5 / 0.5;
-        r.scale = 1 + 0.09 * Math.pow(1 - beat, 3);
-        break;
-      }
-      case "drift-up":
-        r.ty = -0.06 * (localT / Math.max(1e-3, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "drift-down":
-        r.ty = 0.06 * (localT / Math.max(1e-3, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "focus-in": {
-        const k2 = clamp014(localT / 0.6);
-        r.scale = 1.03 - 0.03 * k2;
-        break;
-      }
       case "chroma":
         r.scale = 1.01 + 0.01 * Math.sin(localT * 1.7);
         break;
@@ -8507,6 +8727,114 @@ var Engine = class {
     return r;
   }
   /** Glitch bursts: ~70 ms window every ~500 ms, deterministic per clip. */
+  /**
+   * Which effects are built by rewriting pixels rather than moving them.
+   *
+   * The distinction is the whole point of the fourth wave. 30 of the original
+   * 36 effects were scale/rotate/translate with different numbers, which is why
+   * the catalogue read as "they all look similar". These rewrite the frame.
+   */
+  static PIXEL_EFFECTS = /* @__PURE__ */ new Set([
+    "neon-edge",
+    "heat-haze",
+    "shockwave",
+    "ripple",
+    "glass",
+    "dither",
+    "halftone",
+    "xray",
+    "strobe",
+    "displace",
+    "mirror-world",
+    "color-freeze",
+    "glow-up"
+  ]);
+  /**
+   * Per-pixel effect pass.
+   *
+   * Works on a REDUCED copy of the frame, not the full grid. Two reasons: the
+   * per-pixel loops are the most expensive thing in draw(), and on a phone a
+   * full 1080p readback per frame during playback is a frame-rate disaster.
+   * Downscaling to a long edge of `passSide` and scaling back up also gives the
+   * dither/halftone family their characteristic chunky grain for free.
+   *
+   * The callback gets a REAL view of the frame, not a formula that stands in for
+   * one: `sample(u,v)` reads an actual neighbour pixel and `edge(u,v)` is a real
+   * luminance gradient over the actual buffer. The first version of this helper
+   * synthesised both from sine waves, which produced a uniform noise field no
+   * matter what the footage was — an effect that is wired up but does not look at
+   * the picture is worse than no effect at all, and the screenshot showed it
+   * immediately.
+   */
+  pixelPass(W, H, alpha, passSide, fn) {
+    const src = this.canvas;
+    if (!src) return false;
+    const k = Math.min(1, passSide / Math.max(W, H));
+    const pw = Math.max(8, Math.round(W * k));
+    const ph = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = pw;
+    work.height = ph;
+    const wctx = work.getContext("2d");
+    const ctx = this.ctx;
+    if (!wctx || !ctx) return false;
+    wctx.clearRect(0, 0, pw, ph);
+    wctx.drawImage(src, 0, 0, pw, ph);
+    const img = wctx.getImageData(0, 0, pw, ph);
+    const d = img.data;
+    const at = (x, y) => {
+      const cx = Math.min(pw - 1, Math.max(0, x | 0));
+      const cy = Math.min(ph - 1, Math.max(0, y | 0));
+      const i = (cy * pw + cx) * 4;
+      return [d[i], d[i + 1], d[i + 2]];
+    };
+    const lumaAt = (x, y) => {
+      const c = at(x, y);
+      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    };
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const i = (y * pw + x) * 4;
+        const lum = lumaAt(x, y);
+        const view2 = {
+          r: d[i],
+          g: d[i + 1],
+          b: d[i + 2],
+          x,
+          y,
+          nx: pw > 1 ? x / (pw - 1) : 0,
+          ny: ph > 1 ? y / (ph - 1) : 0,
+          lum,
+          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+          // Real Sobel-lite: horizontal + vertical luminance gradient.
+          edge: () => {
+            const gx = Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
+            const gy = Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
+            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+          }
+        };
+        const out = fn(view2);
+        d[i] = out[0];
+        d[i + 1] = out[1];
+        d[i + 2] = out[2];
+        d[i + 3] = out[3];
+      }
+    }
+    wctx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(work, 0, 0, W, H);
+    ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+  /** Which colour the neon/colour-freeze effects are currently using. */
+  neonColour(t) {
+    const i = Math.floor(Math.abs(t) / 1.6) % NEON_BANK.length;
+    return NEON_BANK[i];
+  }
   glitchWindow(localT) {
     const seed = hashId("g") + localT * 10 | 0;
     void seed;
