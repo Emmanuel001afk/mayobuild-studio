@@ -1311,6 +1311,44 @@ having it. Nothing was added this stage: guessing at what "after effects" means
 would produce exactly the kind of names-without-implementations the audit exists
 to prevent.
 
+### A UI pass that fixed only what was broken (Stage 15)
+
+The request was explicit: fix the places that are wrong, not everything. So this
+stage is an investigation with five findings, not a restyle. The full table with
+evidence is in `docs-mayocut-ui-findings.md`; the short version:
+
+| # | Problem | Why it was wrong |
+|---|---|---|
+| 1 | Text **align** did nothing | The buttons stored `align`; `engine.ts` never read it. Every line was drawn centred. |
+| 2 | Phone bottom bar had **two buttons doing the same thing** | "Media" and "Add" both opened the Library drawer. A comment in the code admitted it. |
+| 3 | Phone Library had **two nested scroll containers** | The drawer wrapped Library in `overflow-y-auto overscroll-contain`, and Library has its own scroller. Nested scrollers swallow the touch at the end of the inner list. |
+| 4 | **Dead inspector tabs** | An audio clip was still offered Video / Speed / Anim / Adjust, none of which exist for it — each tap produced a "No X settings" toast. |
+| 5 | Rail "Adjust" **duplicated the inspector's sliders** | Ten grade sliders in two places with their own defaults, one of them behind a rail entry. |
+
+**The align bug was the worst kind of incomplete.** The control stored a value,
+the preview ignored it, and the button still showed itself as active — so the
+editor silently disagreed with the user. Two things made it hard to see: the
+canvas runs in `textAlign = "center"` mode, so drawing a line at `0` centres it
+either way (moving the start point alone changes nothing), and the underline was
+drawn from `-w / 2` regardless. Both are fixed, and the pixel test measures the
+short line's right edge under all three settings — `1040 / 1040 / 1040` with the
+bug, and three distinct values now.
+
+**What was deliberately NOT changed.** Three surfaces were inspected and left
+alone because they were already correct: the Effects panel (one dropdown plus the
+Library tab, which is the right split), the Scopes panel (its own rail entry is
+justified — nothing else shows them), and the inspector's section anchors (every
+tab resolves for every clip type it is offered on). Speed curves still are not in
+the property graph, and "preparing video on speed change" is still unreproduced;
+both are real gaps but neither is a layout problem, and pretending otherwise
+would be the padding this stage exists to avoid.
+
+**A test that had been passing for the wrong reason.** `smoke-editor.mjs` looked
+for a rail entry titled "Adjust" to reach the scopes. Renaming the entry to
+"Scopes" made the check fail — and it turned out the selector had been finding
+the *old* entry only by name, so it silently verified nothing once the name was
+right. It now asserts the entry exists and then the scope buttons, separately.
+
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert

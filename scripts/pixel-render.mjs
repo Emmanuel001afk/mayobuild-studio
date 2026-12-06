@@ -560,6 +560,96 @@ await t("a CUT does not flash black while the incoming clip is still decoding", 
   assert.ok(seam[0] > 200, `the previous frame should be held at the cut, got ${seam}`);
 });
 
+await t("text alignment actually MOVES the text (left / centre / right)", async () => {
+  // The align buttons stored a value and the renderer never read it, so all
+  // three looked identical. A two-line block makes it measurable: with a
+  // shorter first line, left/centre/right put that line's RIGHT EDGE in three
+  // different places while the longest line stays put.
+  const p0 = W;
+  const bands = async (align) => {
+    const p = T.newProject("align", "16:9");
+    p.background = "#000000";
+    p.tracks = [
+      {
+        id: "t1",
+        kind: "overlay",
+        clips: [
+          {
+            id: "o1",
+            kind: "text",
+            text: "SHORT\nLONGER LINE",
+            start: 0,
+            duration: 4,
+            x: 0,
+            y: 0,
+            scale: 1,
+            size: 48,
+            color: "#ffffff",
+            align,
+            pos: "mc",
+            font: "system",
+          },
+        ],
+      },
+    ];
+    const e = new E.Engine(p);
+    const cv = createCanvas(W, H);
+    e.bind(cv);
+    e.canvas = cv;
+    e.ctx = cv.getContext("2d");
+    e.t = 1.0;
+    e.draw();
+    const g = cv.getContext("2d");
+    const rows = [];
+    for (let y = 0; y < cv.height; y += 2) {
+      let min = 1e9,
+        max = -1;
+      for (let x = 0; x < cv.width; x += 2) {
+        const d = g.getImageData(x, y, 1, 1).data;
+        if (d[0] + d[1] + d[2] > 300) {
+          if (x < min) min = x;
+          if (x > max) max = x;
+        }
+      }
+      if (max > 0) rows.push({ y, min, max });
+    }
+    const out = [];
+    let cur = null;
+    for (const r of rows) {
+      if (!cur || r.y - cur.yEnd > 6) {
+        cur = { yStart: r.y, yEnd: r.y, min: r.min, max: r.max };
+        out.push(cur);
+      } else {
+        cur.yEnd = r.y;
+        cur.min = Math.min(cur.min, r.min);
+        cur.max = Math.max(cur.max, r.max);
+      }
+    }
+    return out;
+  };
+  const L = await bands("left");
+  const C = await bands("center");
+  const R = await bands("right");
+  assert.ok(L.length >= 2, `expected two text lines, found ${L.length}`);
+  // the FIRST line is the short one: its right edge must advance left->centre->right
+  assert.ok(
+    L[0].max < C[0].max && C[0].max < R[0].max,
+    `short line should sit progressively further right: ${L[0].max} / ${C[0].max} / ${R[0].max}`,
+  );
+  assert.ok(
+    L[0].max - R[0].max < -30,
+    `left and right must differ by a real distance, not a pixel: ${L[0].max} vs ${R[0].max}`,
+  );
+  // the LONGEST line keeps the same extent under all three settings
+  const longOf = (b) => b[b.length - 1];
+  assert.ok(
+    Math.abs(longOf(L).min - longOf(R).min) <= 3 && Math.abs(longOf(L).max - longOf(R).max) <= 3,
+    `the longest line defines the block edge and should not move: ` +
+      `L ${longOf(L).min}-${longOf(L).max} R ${longOf(R).min}-${longOf(R).max}`,
+  );
+  void p0;
+});
+
 await t("a fresh engine with no curves is unchanged by all of this", async () => {
   // The regression guard: every feature above must be inert when unused.
   const a = await render({ at: 1 });

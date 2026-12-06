@@ -4072,6 +4072,76 @@ await t('the overlay sync actually applies that rule', () => {
   assert.ok(/overlaySharesMainVideo\(/.test(body), 'the overlay branch must check for a shared decoder');
 });
 
+await t('the inspector only offers tabs that exist for the selection', () => {
+  // Four of the five tabs are jumps to a section anchor. An audio clip has no
+  // Video/Speed/Anim/Adjust section, so offering them produced a "No X settings"
+  // toast per tap — the UI knew the section was missing and offered it anyway.
+  const src = readFileSync('src/mayocut/components/Editor.tsx', 'utf8');
+  assert.ok(/const INSPECTOR_TABS = \(\(\) => \{/.test(src),
+    'the tab list must be derived, not a fixed array');
+  assert.ok(/kind === "audio"\)\s*\n?\s*return all\.filter/.test(src),
+    'an audio selection must narrow the tabs to audio');
+  assert.ok(/kind === "adjustment"\)\s*\n?\s*return all\.filter/.test(src),
+    'an adjustment band must narrow the tabs to adjust');
+  // and the jump handler must still be able to say when a section is genuinely
+  // absent, rather than silently doing nothing
+  assert.ok(/toast\.info\(/.test(src.slice(src.indexOf('const jumpToInspectorSection'))),
+    'the "no settings for this clip" path must still explain itself');
+});
+
+await t('the phone bottom bar has no two buttons that do the same thing', () => {
+  // "Media" and "Add" both opened the Library drawer under different labels and
+  // icons, so a quarter of the prime navigation did nothing new.
+  const src = readFileSync('src/mayocut/components/Editor.tsx', 'utf8');
+  const bar = src.slice(src.indexOf('const bottomBar ='), src.indexOf('const bottomBar =') + 2200);
+  assert.ok(!/label: "Add"/.test(bar), 'the duplicate "Add" button is back');
+  assert.ok(/label: "Duplicate"/.test(bar), 'the duplicate action is missing');
+  assert.ok(/if \(selection\) doDuplicate\(\)/.test(bar), 'the button must actually duplicate');
+  // every bar entry needs a distinct destination/action
+  const ids = [...bar.matchAll(/id: "([a-z]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, 'duplicate ids in the bottom bar');
+});
+
+await t('the phone library drawer does not nest two scroll containers', () => {
+  // The drawer wrapped Library in `overflow-y-auto overscroll-contain` while
+  // Library has its own scrolling body. Nested scrollers swallow the touch at
+  // the end of the inner list, so the last rows of a long tab are unreachable.
+  const ed = readFileSync('src/mayocut/components/Editor.tsx', 'utf8');
+  const drawer = ed.slice(ed.indexOf('sheet === "media"'), ed.indexOf('sheet === "media"') + 1400);
+  // Strip comments first: the explanation above the markup names the class it is
+  // telling you not to use.
+  const markup = drawer.replace(/\{\/\*[\s\S]*?\*\/\}/g, '').replace(/\/\/[^\n]*/g, '');
+  assert.ok(!/overflow-y-auto/.test(markup),
+    'the media drawer must not add its own scroller around the library');
+  const lib = readFileSync('src/mayocut/components/Library.tsx', 'utf8');
+  const scrollers = (lib.match(/overflow-y-auto/g) || []).length;
+  assert.equal(scrollers, 1, `the library should have exactly one scroll region, found ${scrollers}`);
+});
+
+await t('the desktop rail does not duplicate the inspector grade sliders', () => {
+  // The rail's "Adjust" entry held the scopes AND a second set of ten grade
+  // sliders that the inspector already owns — two sources of truth for the same
+  // numbers, in a panel the user has to reach past the timeline to see. The entry
+  // is now "Scopes" and only holds the scopes.
+  const ed = readFileSync('src/mayocut/components/Editor.tsx', 'utf8');
+  assert.ok(/\{ id: "adjust", label: "Scopes"/.test(ed), 'the rail entry must be named for what it holds');
+  // no second temperature/vignette/split-tone slider strip outside the inspector
+  const strip = ed.slice(ed.indexOf('workspaceTab === "adjust"'));
+  assert.ok(!/\["temperature", "Temperature"/.test(strip),
+    'the duplicated grade sliders are back in the rail');
+});
+
+await t('the library has no tab that cannot do anything', () => {
+  // "Adjust" was a tab whose entire content was "this lives in the inspector"
+  // plus one button, in a 9-tab strip that already clips labels on a phone.
+  const lib = readFileSync('src/mayocut/components/Library.tsx', 'utf8');
+  assert.ok(!/tab === "adjust"/.test(lib), 'the dead-end Adjust tab is back');
+  // the tab LIST is what the user sees; the union may keep an id only if a body
+  // still renders it, so check the list itself.
+  assert.ok(!/\{ id: "adjust"/.test(lib), 'the dead-end Adjust tab is in the tab list');
+  assert.ok(!/tab === "adjust"/.test(lib), 'an adjust body was re-added');
+});
+
 console.log('ripple.ts — deleting without desyncing the timeline');
 const mkTracks = () => [
   { id: 't_text', name: 'Text', clips: [{ id: 'cap', kind: 'text', start: 7, duration: 2 }] },

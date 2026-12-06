@@ -578,11 +578,16 @@ if (!graphicNamed) {
     !!norm && normOpts.some((o) => /LUFS/.test(o)) && normOpts.length >= 4,
   ]);
 
-  // scopes panel in the adjust tab
-  const adjustTab = [...document.querySelectorAll("button")].find(
-    (b) => (b.getAttribute("title") || "") === "Adjust",
+  // Scopes panel. This used to look for a rail entry titled "Adjust", which
+  // held BOTH the scopes and a duplicate set of grade sliders that the inspector
+  // already owns. The sliders were removed and the entry renamed to what it
+  // actually is; this check follows the rename, and the scope buttons are still
+  // the thing being asserted.
+  const scopesTab = [...document.querySelectorAll("button")].find(
+    (b) => (b.getAttribute("title") || "") === "Scopes",
   );
-  adjustTab?.click();
+  if (!scopesTab) checks.push(["scopes rail entry present", false]);
+  scopesTab?.click();
   await wait(400);
   const scopeLabels = ["Histogram", "Wave", "Vector"];
   const haveScopes = scopeLabels.filter((l) =>
@@ -672,7 +677,7 @@ const LIBRARY_TABS = [
   { label: "Effects", expect: /camera|motion|impact|select a clip/i },
   { label: "Transitions", expect: /transition|wipe|crossfade|select a clip/i },
   { label: "Filters", expect: /look|original|select a clip/i },
-  { label: "Adjust", expect: /brightness|contrast|select a main-track/i },
+  { label: "Scopes", expect: /scope|select a main-track|brightness/i },
   { label: "Captions", expect: /caption/i },
   // main's rail also carries an AI Studio entry; it must not regress either
   { label: "AI Studio", expect: /ai studio|assistant|open ai/i },

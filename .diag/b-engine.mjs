@@ -9067,8 +9067,15 @@ var Engine = class {
       ctx.fill();
     }
     const color = c.color ?? "#ffffff";
+    const align = c.align ?? "center";
+    const alignOffset = (l) => {
+      const w = measure(l);
+      if (align === "left") return -widest / 2;
+      if (align === "right") return widest / 2 - w;
+      return -w / 2;
+    };
     const drawLine = (l, yy) => {
-      const startX = -measure(l) / 2;
+      const startX = alignOffset(l);
       if (tracking > 0.01 || anim2 === "wave") {
         let cx = startX;
         let gi = 0;
@@ -9091,8 +9098,9 @@ var Engine = class {
           gi++;
         }
       } else {
-        ctx.fillText(l, 0, yy);
-        if (c.stroke && c.stroke > 0) ctx.strokeText(l, 0, yy);
+        const cxLine = alignOffset(l) + measure(l) / 2;
+        ctx.fillText(l, cxLine, yy);
+        if (c.stroke && c.stroke > 0) ctx.strokeText(l, cxLine, yy);
       }
       if (c.underline) {
         const w = measure(l);
@@ -9100,7 +9108,7 @@ var Engine = class {
         ctx.save();
         ctx.shadowBlur = 0;
         ctx.globalAlpha = ctx.globalAlpha * 0.95;
-        ctx.fillRect(-w / 2, uy, w, Math.max(1.5, px * 0.06));
+        ctx.fillRect(alignOffset(l), uy, w, Math.max(1.5, px * 0.06));
         ctx.restore();
       }
     };

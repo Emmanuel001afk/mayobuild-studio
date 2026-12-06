@@ -13,6 +13,8 @@ import {
   Mic,
   Music,
   Plus,
+  Copy,
+  Activity,
   RotateCcw,
   RotateCw,
   Scissors,
@@ -2419,7 +2421,7 @@ export function Editor({
     { id: "effects", label: "Effects", icon: Sparkles },
     { id: "filters", label: "Filters", icon: SlidersHorizontal },
     { id: "transitions", label: "Transitions", icon: Scissors },
-    { id: "adjust", label: "Adjust", icon: SlidersHorizontal },
+    { id: "adjust", label: "Scopes", icon: Activity },
     { id: "captions", label: "Captions", icon: Clapperboard },
     { id: "ai", label: "AI Studio", icon: Sparkles },
   ] as const;
@@ -2936,56 +2938,12 @@ export function Editor({
             version={drawVersion}
           />
         )}
-        {workspaceTab === "adjust" && (
-          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
-            {!selectedMainClip ? (
-              <p className="text-[10px] text-muted-foreground">
-                Select a main-track clip, then drag these. The preview updates as you move them.
-              </p>
-            ) : (
-              (
-                [
-                  ["brightness", "Brightness", 40, 200],
-                  ["contrast", "Contrast", 40, 200],
-                  ["saturation", "Saturation", 0, 250],
-                  ["hue", "Hue", -180, 180],
-                  ["temperature", "Temperature", -100, 100],
-                  ["tint", "Tint", -100, 100],
-                  ["fade", "Fade", 0, 100],
-                  ["sharpen", "Sharpen", 0, 100],
-                  ["vignette", "Vignette", 0, 100],
-                  ["splitTone", "Split tone", 0, 100],
-                ] as const
-              ).map(([key, label, min, max]) => (
-                <label key={key} className="block">
-                  <span className="flex justify-between text-[10px] text-muted-foreground">
-                    <span>{label}</span>
-                    <span className="tabular-nums">{selectedMainClip.adjust?.[key] ?? 0}</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={min}
-                    max={max}
-                    step={1}
-                    value={selectedMainClip.adjust?.[key] ?? (key === "hue" ? 0 : 100)}
-                    onChange={(e) =>
-                      applyAdjust({ [key]: Number(e.target.value) } as Partial<FilterAdjust>)
-                    }
-                    className="w-full accent-cyan-400"
-                  />
-                </label>
-              ))
-            )}
-            {selectedMainClip && (
-              <button
-                className="mb-btn-ghost w-full h-7 text-[10px] mt-1"
-                onClick={() => applyAdjust(DEFAULT_ADJUST, true)}
-              >
-                Reset adjustments
-              </button>
-            )}
-          </div>
-        )}
+        {/* The grade sliders that used to live here are gone. They were a SECOND
+            set of the same ten numbers as the inspector's Adjust section, in a
+            panel you have to reach past the timeline to see, with its own idea
+            of the defaults — and duplicated state is how two panels end up
+            disagreeing. The inspector is the single place to grade a clip; this
+            rail entry keeps only the scopes, which exist nowhere else. */}
         {workspaceTab === "captions" && (
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
             <Clapperboard className="h-7 w-7 text-primary" />
@@ -3531,13 +3489,30 @@ export function Editor({
     });
   };
 
-  const INSPECTOR_TABS = [
-    { id: "video", label: "Video" },
-    { id: "audio", label: "Audio" },
-    { id: "speed", label: "Speed" },
-    { id: "anim", label: "Anim" },
-    { id: "adjust", label: "Adjust" },
-  ];
+  // Every tab is a jump to a section anchor in the Inspector, so a tab must only
+  // be offered when that anchor EXISTS for the current selection. An audio clip
+  // has no "Video"/"Speed"/"Anim"/"Adjust" section, so those four used to be
+  // buttons that could only ever produce a "No X settings for this clip" toast —
+  // the UI knew the section was missing and offered it anyway.
+  //
+  // The rule is derived from the selection, not from a second hand-maintained
+  // list, so it cannot drift when a section is added or removed.
+  const INSPECTOR_TABS = (() => {
+    const all = [
+      { id: "video", label: "Video" },
+      { id: "audio", label: "Audio" },
+      { id: "speed", label: "Speed" },
+      { id: "anim", label: "Anim" },
+      { id: "adjust", label: "Adjust" },
+    ];
+    if (!selection) return all;
+    const kind = selClip && "kind" in selClip ? selClip.kind : null;
+    if (selection.lane === "overlay" && kind === "audio")
+      return all.filter((tb) => tb.id === "audio");
+    if (selection.lane === "overlay" && kind === "adjustment")
+      return all.filter((tb) => tb.id === "adjust");
+    return all;
+  })();
   const inspectorTabs = (
     <div className="shrink-0 border-b border-border flex items-stretch overflow-x-auto no-scrollbar">
       {INSPECTOR_TABS.map((tb) => {
@@ -3571,8 +3546,13 @@ export function Editor({
     >
       {(
         [
-          { id: "media", icon: Film, label: "Media" },
-          { id: "add", icon: Plus, label: "Add" },
+          { id: "media", icon: Film, label: "Library" },
+          // The second slot used to be "Add", which opened the SAME drawer as
+          // "Media": two labels, two icons, one destination, and a quarter of
+          // the phone's prime navigation gone. It is now a duplicate, which is
+          // an action you actually reach for constantly and which previously
+          // had no touch target at all on a phone.
+          { id: "duplicate", icon: Copy, label: "Duplicate" },
           { id: "tune", icon: SlidersHorizontal, label: "Tune" },
           { id: "assist", icon: Sparkles, label: "Assist" },
         ] as const
@@ -3580,18 +3560,26 @@ export function Editor({
         <button
           key={b.id}
           className={`flex flex-col items-center justify-center gap-0.5 text-[10px] ${
-            b.id === "assist" || sheet === b.id ? "text-cyan-300" : "text-muted-foreground"
+            b.id === "assist"
+              ? "text-cyan-300"
+              : b.id === "duplicate"
+                ? selection
+                  ? "text-muted-foreground"
+                  : "text-muted-foreground/40"
+                : sheet === b.id
+                  ? "text-cyan-300"
+                  : "text-muted-foreground"
           }`}
+          disabled={b.id === "duplicate" && !selection}
+          title={b.id === "duplicate" ? "Duplicate the selected clip" : undefined}
           onClick={() => {
             if (b.id === "assist") {
               setAssistInitialTab("tools");
               setAssistOpen(true);
+            } else if (b.id === "duplicate") {
+              if (selection) doDuplicate();
             } else {
-              // "Add" and "Media" both open the Library drawer: every creation
-              // category now lives in one panel, so a separate Add sheet would
-              // be a second, thinner copy of it.
-              const target = b.id === "add" ? "media" : b.id;
-              setSheet(sheet === target ? null : target);
+              setSheet(sheet === b.id ? null : b.id);
             }
           }}
         >
@@ -3706,10 +3694,17 @@ export function Editor({
           <DrawerHeader className="p-3 pb-2 text-left shrink-0">
             <DrawerTitle className="text-sm">Media library</DrawerTitle>
           </DrawerHeader>
-          {/* the ONE scrolling region — must be a flex child of a flex parent */}
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-            {libraryNode}
-          </div>
+          {/* ONE scrolling region, and it is the Library's own — NOT a wrapper
+              around it.
+              This used to be a scroll container wrapping another scroll
+              container (Library.tsx has its own `overflow-y-auto` body). Two
+              nested scrollers with `overscroll-contain` on the outer one is the
+              classic phone trap: the inner list scrolls until it ends, then the
+              touch is swallowed instead of continuing to the outer scroller, so
+              the last rows of a long tab can be unreachable.
+              The drawer already supplies the flex parent, so the Library's
+              body can be the single scroller. */}
+          <div className="flex-1 min-h-0 flex flex-col">{libraryNode}</div>
         </DrawerContent>
       </Drawer>
       <Drawer open={sheet === "tune"} onClose={() => setSheet(null)}>
