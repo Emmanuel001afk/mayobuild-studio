@@ -45,13 +45,21 @@ import {
   reverseWindow,
 } from "./reverse-audio";
 import { clampGeometry, coverSourceRect, isDefaultGeometry, type FrameGeometry } from "./geometry";
-import { planSteppedExport, recordThroughput, type ExportPlan } from "./export-plan";
+import {
+  exportSpan,
+  gifSpanMs,
+  planSteppedExport,
+  recordThroughput,
+  type ExportPlan,
+} from "./export-plan";
 import { audioFxRecipe, buildAudioFx, makeImpulse, type AudioFxId } from "./audio-fx";
 import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
 import {
   blocksPlayback,
   overlaySharesMainVideo,
+  playbackStartTime,
+  playStartBudgetMs,
   shouldHardStop,
   shouldHoldLastFrame,
   type VideoPlaybackState,
@@ -1408,12 +1416,19 @@ export class Engine {
     if (this.playing) return;
     if (this.duration() === 0) return;
     await this.ensureAudio();
-    if (this.t >= this.duration() - 0.02) this.t = 0;
-    // Wait for the opening frame before the clock starts moving. Without this
-    // the first ~0.3 s of every video played over a blank/placeholder frame
-    // while the element was still seeking — the "starts black with no volume"
-    // report. Bounded, so a broken source cannot hang Play.
-    await this.awaitFrameFor(this.t, 700);
+    // Where Play actually starts. This used to rewind only at the very end of
+    // the timeline, so Play from the first fraction of a second "did not start
+    // from the beginning" and could look like it never moved.
+    this.t = playbackStartTime(this.t, this.duration());
+    this.syncElements(true);
+    this.onTime?.(this.t);
+    // Wait for the opening frame before the clock starts moving, but only while
+    // something on screen has never produced a frame. Without the wait the first
+    // ~0.3 s of a cold video played over a blank frame (the "starts black"
+    // report); with an unconditional wait, Play on an already-visible clip
+    // stalled for up to 700 ms and felt dead.
+    const cold = this.videosAwaitingFrame().length > 0;
+    await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
     this.lastNow = performance.now();
     this.lastPaintAt = 0;
@@ -5750,7 +5765,12 @@ export class Engine {
     if (!this.canvas) throw new Error("Canvas not ready");
     const fps = Math.min(20, Math.max(6, opts.fps ?? 12));
     const maxSide = Math.min(720, Math.max(160, opts.maxSide ?? 480));
-    const maxSeconds = Math.min(120, Math.max(1, opts.maxSeconds ?? 20));
+    // Whole timeline by default. This defaulted to 20 s, so a longer project
+    // exported a 20-second GIF and said nothing — the "part of it just cut off"
+    // report. The documented ceiling is GIF_MAX_SECONDS and the caller is told
+    // when it bites (see gifSpanMs).
+    const span = gifSpanMs(opts.maxSeconds, this.duration());
+    const maxSeconds = span.seconds;
     const base = ASPECTS[this.project.aspect];
     const k = maxSide / Math.max(base.w, base.h);
     const W = Math.max(16, Math.round((base.w * k) / 2) * 2);
@@ -6109,9 +6129,12 @@ export class Engine {
     opts: { sampleRate?: number; seconds?: number; from?: number; to?: number } = {},
   ): Promise<Blob> {
     const sr = Math.min(48000, Math.max(22050, opts.sampleRate ?? 44100));
-    const from = Math.max(0, opts.from ?? 0);
-    const to = Math.min(opts.to ?? this.duration(), 60 * 30);
-    if (to - from <= 0.05) throw new Error("Nothing to export — add media first");
+    // The whole timeline, with no hidden ceiling. This used to be clamped to
+    // 30 minutes, so a longer project exported audio that stopped mid-way with
+    // no error — the "part of it just cut off" report.
+    const span = exportSpan(opts, this.duration());
+    if (!span) throw new Error("Nothing to export — add media first");
+    const { from, to } = span;
     const OCtor =
       window.OfflineAudioContext ??
       (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })

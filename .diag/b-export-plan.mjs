@@ -69,10 +69,28 @@ function fmtDuration(sec) {
   const h = Math.floor(m / 60);
   return `${h} h ${m % 60} min`;
 }
+function exportSpan(opts, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const from = Number.isFinite(opts.from) ? Math.max(0, opts.from) : 0;
+  const requested = Number.isFinite(opts.to) ? opts.to : dur;
+  const to = Math.min(dur, requested);
+  if (!Number.isFinite(to) || to - from <= 0.05) return null;
+  return { from, to };
+}
+var GIF_MAX_SECONDS = 120;
+function gifSpanMs(requestedMaxSeconds, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const asked = Number.isFinite(requestedMaxSeconds) ? Math.max(0.5, requestedMaxSeconds) : Infinity;
+  const seconds = Math.min(GIF_MAX_SECONDS, asked, dur);
+  return { seconds, truncated: dur > seconds + 0.05 };
+}
 export {
+  GIF_MAX_SECONDS,
   REALTIME_CUTOFF,
   chooseStrategy,
+  exportSpan,
   fmtDuration,
+  gifSpanMs,
   planSteppedExport,
   recordThroughput
 };

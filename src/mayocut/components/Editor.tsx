@@ -32,12 +32,13 @@ import { tts } from "../tts";
 import { can, device } from "../device";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
 import { importLut, loadAllLuts } from "../luts";
-import { db, requestPersistentStorage } from "../idb";
+import { db, requestPersistentStorage, storageUsage } from "../idb";
 import { PHONE_LAYOUT_QUERY } from "../playback";
 import {
   AUTOSAVE_DEBOUNCE_MS,
   AUTOSAVE_MAX_WAIT_MS,
   describeWriteFailure,
+  fitsBudget,
   repairProject,
   shouldAutosave,
 } from "../persistence";
@@ -87,6 +88,7 @@ import {
   type TransitionKind,
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
+import { gifSpanMs } from "../export-plan";
 import { findSharedSourceConflicts, makeRenderPlan } from "../timeline";
 import { Timeline } from "./Timeline";
 import { Inspector } from "./Inspector";
@@ -1361,6 +1363,18 @@ export function Editor({
     try {
       // Ask the browser to protect the local library from automatic eviction.
       void navigator.storage?.persist?.().catch(() => false);
+      // Check the budget BEFORE copying, exactly as the projects screen does.
+      // Importing here used to skip this, so a phone (whose per-origin quota is
+      // far smaller than a desktop's) copied a large clip for a minute and then
+      // failed at the last step — the "media import does not work" report. The
+      // editor is also the only path that can ADD to a library that is already
+      // near full, which makes the missing check worse than it looks.
+      const need = accepted.reduce((n, f) => n + f.size, 0);
+      const fit = fitsBudget(need, await storageUsage());
+      if (!fit.ok) {
+        toast.error(fit.reason, { description: "Delete a project or export, then import again." });
+        return;
+      }
       const items = await importFiles(accepted, (done, total) => {
         setImportProgress({ done, total });
       });
@@ -1368,14 +1382,37 @@ export function Editor({
         toast.error("No media could be read from those files");
         return;
       }
-      // pair by the item's own sourceFile — never by array index, which
-      // drifts as soon as one file is skipped and stores the wrong bytes
-      await Promise.all(items.map(({ sourceFile, ...item }) => db.putMedia(item, sourceFile)));
+      // Write one at a time and report which files failed, instead of
+      // Promise.all: a single QuotaExceededError used to reject the whole batch,
+      // so files that DID get stored never appeared in the library until reload,
+      // and the message named no file.
+      const writeFailures: string[] = [];
+      const storedIds: string[] = [];
+      for (const { sourceFile, ...item } of items) {
+        try {
+          await db.putMedia(item, sourceFile);
+          storedIds.push(item.id);
+        } catch (error) {
+          writeFailures.push(
+            `${item.name} (${describeWriteFailure(error).kind === "quota" ? "no space" : "write failed"})`,
+          );
+        }
+      }
+      if (storedIds.length === 0) {
+        toast.error("None of those files could be saved on this device", {
+          description: `${writeFailures.slice(0, 3).join(", ")}${writeFailures.length > 3 ? "…" : ""}. Free some space and try again.`,
+        });
+        return;
+      }
       const all = await db.listMedia();
       setMedia(all);
       engineRef.current?.setMedia(all);
+      // Everything below describes what is really on the device, so it must be
+      // filtered to the files whose write succeeded — announcing "Added 5 items"
+      // for 2 stored files is how a half-failed import looked like success.
+      const kept = items.filter((item) => storedIds.includes(item.id));
       // Attach each source only after its metadata/frame probe has completed.
-      for (const item of items) {
+      for (const item of kept) {
         const blob = await db.getBlob(item.id);
         if (blob) engineRef.current?.attachUrl(item.id, URL.createObjectURL(blob));
       }
@@ -1383,12 +1420,20 @@ export function Editor({
       // clip never delays the moment the user sees their footage. It is
       // best-effort: a phone with no spare CPU simply keeps the original.
       queueProxyBuilds(
-        items.filter((item) => item.kind === "video" && !item.unplayable),
+        kept.filter((item) => item.kind === "video" && !item.unplayable),
         (mediaId, proxy) => engineRef.current?.attachProxy(mediaId, URL.createObjectURL(proxy)),
       );
-      const badVideos = items.filter((item) => item.kind === "video" && item.unplayable);
-      const badImages = items.filter((item) => item.kind === "image" && item.unplayable);
-      toast.success(`Added ${items.length} media item${items.length === 1 ? "" : "s"}`);
+      const badVideos = kept.filter((item) => item.kind === "video" && item.unplayable);
+      const badImages = kept.filter((item) => item.kind === "image" && item.unplayable);
+      toast.success(`Added ${kept.length} media item${kept.length === 1 ? "" : "s"}`);
+      if (writeFailures.length) {
+        toast.error(
+          `${writeFailures.length} file${writeFailures.length > 1 ? "s" : ""} could not be saved on this device`,
+          {
+            description: `${writeFailures.slice(0, 3).join(", ")}${writeFailures.length > 3 ? "…" : ""}. Free some space and import again.`,
+          },
+        );
+      }
       if (badVideos.length) {
         const hevcCount = badVideos.filter((item) => item.codecHint === "HEVC/H.265").length;
         const knownCodecs = badVideos
@@ -1950,7 +1995,15 @@ export function Editor({
       setExporting(true);
       setExportProgress(0);
       try {
-        toast.info("GIF renders frame-by-frame — a few seconds per clip length");
+        // Say what is actually going to be written. The renderer used to stop at
+        // 20 s in silence; now it covers the timeline and, if the documented
+        // ceiling bites, the user is told before the file exists.
+        const gif = gifSpanMs(undefined, eng.duration());
+        toast.info(
+          gif.truncated
+            ? `GIF exports the first ${Math.round(gif.seconds)} s of ${Math.round(eng.duration())} s — use MP4 or WebM for the whole video`
+            : "GIF renders frame-by-frame — a few seconds per clip length",
+        );
         const blob = await eng.exportGIF(
           { fps: Math.min(exportFps, 15), maxSide: exportRes === 2 ? 720 : 480 },
           (p) => setExportProgress(p),

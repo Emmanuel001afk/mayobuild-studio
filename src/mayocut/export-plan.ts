@@ -162,3 +162,57 @@ export function fmtDuration(sec: number): string {
   const h = Math.floor(m / 60);
   return `${h} h ${m % 60} min`;
 }
+
+/**
+ * The span an export must cover: the WHOLE timeline, unless the caller asked
+ * for an explicit range (a loop region, "export selection").
+ *
+ * This exists because the audio export used to end with
+ * `Math.min(opts.to ?? this.duration(), 60 * 30)` — an undocumented 30-minute
+ * ceiling. Any project longer than half an hour exported a WAV whose sound
+ * simply stopped, with no warning: the "some part of it just cut off" report.
+ * A limit that nobody asked for is not a safety feature, it is a silent
+ * truncation. Video paths had the same shape of bug from the other direction —
+ * they ended at the playhead's end-of-timeline clamp — which is why the audio
+ * clock now runs on its own deadline instead of the video loop.
+ *
+ * A degenerate request (NaN, inverted, nothing on the timeline) returns null so
+ * the caller raises "nothing to export" instead of writing an empty file.
+ */
+export function exportSpan(
+  opts: { from?: number; to?: number },
+  timelineDuration: number,
+): { from: number; to: number } | null {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const from = Number.isFinite(opts.from) ? Math.max(0, opts.from as number) : 0;
+  // No cap: `to` defaults to the end of the timeline and is only ever limited
+  // by the timeline itself (and by an explicit request for less).
+  const requested = Number.isFinite(opts.to) ? (opts.to as number) : dur;
+  const to = Math.min(dur, requested);
+  if (!Number.isFinite(to) || to - from <= 0.05) return null;
+  return { from, to };
+}
+
+/**
+ * How much of the timeline a GIF export covers.
+ *
+ * The GIF renderer defaults to `maxSeconds: 20`, so any longer timeline exported
+ * a 20-second GIF and the UI said nothing about it: another face of the "part of
+ * it just cut off" report. A GIF also has a hard practical ceiling (palette
+ * quantisation, frame-by-frame canvas work on a phone), so the honest fix is to
+ * cover the whole timeline by default, keep one documented ceiling, and TELL the
+ * user when the ceiling bites instead of silently stopping.
+ */
+export const GIF_MAX_SECONDS = 120;
+
+export function gifSpanMs(
+  requestedMaxSeconds: number | undefined,
+  timelineDuration: number,
+): { seconds: number; truncated: boolean } {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const asked = Number.isFinite(requestedMaxSeconds)
+    ? Math.max(0.5, requestedMaxSeconds as number)
+    : Infinity;
+  const seconds = Math.min(GIF_MAX_SECONDS, asked, dur);
+  return { seconds, truncated: dur > seconds + 0.05 };
+}

@@ -17,7 +17,7 @@
     "test:mayocut": "tsx --test tests/mayocut.test.ts",
     "test:fixtures": "node scripts/audit-build.mjs --no-run && node scripts/fixture-bench.mjs",
     "fixtures": "bash scripts/make-fixtures.sh",
-    "test:native": "node --test tests/native-export.test.cjs tests/media-tool-paths.test.cjs"
+    "test:native": "node --test tests/native-export.test.cjs tests/media-tool-paths.test.cjs tests/shell-port.test.cjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

@@ -22,7 +22,10 @@ on:
       - "scripts/smoke-*.mjs"
       - "scripts/pixel-render.mjs"
       - "desktop/native-export.cjs"
+      - "desktop/shell-port.cjs"
+      - "desktop/main.cjs"
       - "tests/native-export.test.cjs"
+      - "tests/shell-port.test.cjs"
       - ".diag/**"
       - ".github/workflows/audit.yml"
   pull_request:
@@ -30,7 +33,10 @@ on:
       - "src/mayocut/**"
       - ".diag/**"
       - "desktop/native-export.cjs"
+      - "desktop/shell-port.cjs"
+      - "desktop/main.cjs"
       - "tests/native-export.test.cjs"
+      - "tests/shell-port.test.cjs"
   workflow_dispatch:
 
 permissions:
@@ -88,6 +94,11 @@ jobs:
           MAYOCUT_TEST_FFMPEG="$PWD/node_modules/@ffmpeg-installer/linux-x64/ffmpeg" \
           MAYOCUT_TEST_FFPROBE="$PWD/node_modules/@ffprobe-installer/linux-x64/ffprobe" \
             node --test tests/native-export.test.cjs tests/media-tool-paths.test.cjs
+
+      # The desktop shell's own origin is a data-durability contract: a new port
+      # per launch means a new empty IndexedDB. No ffmpeg needed for this one.
+      - name: Desktop shell origin is stable
+        run: node --test tests/shell-port.test.cjs
 
       - name: Build offline shell bundle
         run: npm run build:shell

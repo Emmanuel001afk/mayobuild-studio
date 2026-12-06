@@ -1802,6 +1802,38 @@ await t('fmtDuration reads like a person wrote it', () => {
   assert.equal(P.fmtDuration(65), '1 min 5 s');
   assert.equal(P.fmtDuration(0), '0 s');
 });
+await t('an export covers the WHOLE timeline, with no hidden ceiling', () => {
+  // The audio export used to stop at 30 minutes with no warning, and the GIF
+  // export at 20 seconds — the "some part of it just cut off" report.
+  assert.deepEqual(P.exportSpan({}, 30), { from: 0, to: 30 }, 'short project');
+  assert.deepEqual(P.exportSpan({}, 60 * 60), { from: 0, to: 3600 }, 'an hour, not 30 min');
+  assert.deepEqual(P.exportSpan({}, 60 * 60 * 5), { from: 0, to: 18000 }, 'five hours');
+  assert.deepEqual(P.exportSpan({}, 0.5), { from: 0, to: 0.5 });
+});
+await t('an explicit range is still honoured, and never runs past the timeline', () => {
+  assert.deepEqual(P.exportSpan({ from: 10, to: 20 }, 60), { from: 10, to: 20 });
+  assert.deepEqual(P.exportSpan({ to: 20 }, 60), { from: 0, to: 20 }, 'range from the start');
+  assert.deepEqual(P.exportSpan({ from: 10, to: 999 }, 60), { from: 10, to: 60 }, 'clipped to the end');
+  assert.deepEqual(P.exportSpan({ from: -5 }, 60), { from: 0, to: 60 }, 'negative start clamps');
+});
+await t('a degenerate export range says nothing to export instead of writing an empty file', () => {
+  assert.equal(P.exportSpan({}, 0), null, 'empty timeline');
+  assert.equal(P.exportSpan({}, 0.05), null, 'shorter than the minimum');
+  assert.equal(P.exportSpan({ from: 10, to: 10 }, 60), null, 'zero-length range');
+  assert.equal(P.exportSpan({ from: 20, to: 10 }, 60), null, 'inverted range');
+  assert.equal(P.exportSpan({}, Number.NaN), null, 'corrupt duration');
+  assert.deepEqual(P.exportSpan({ to: Number.NaN }, 60), { from: 0, to: 60 }, 'corrupt end = whole');
+});
+await t('a GIF covers the timeline too, and admits it when the ceiling bites', () => {
+  assert.equal(P.gifSpanMs(undefined, 10).seconds, 10, 'short timeline: all of it');
+  assert.equal(P.gifSpanMs(undefined, 10).truncated, false);
+  assert.equal(P.gifSpanMs(undefined, 60).seconds, 60, 'a minute, not the old 20 s default');
+  assert.equal(P.gifSpanMs(undefined, 60).truncated, false);
+  const long = P.gifSpanMs(undefined, 60 * 10);
+  assert.equal(long.seconds, P.GIF_MAX_SECONDS, 'the documented ceiling');
+  assert.equal(long.truncated, true, 'and the user is told, rather than silently cut');
+  assert.equal(P.gifSpanMs(45, 60 * 10).seconds, 45, 'an explicit request wins over the ceiling');
+});
 
 console.log('proxy.ts');
 await t('small footage does not get a proxy', () => {
@@ -2673,6 +2705,38 @@ await t('the overlay case that caused the report: main ready + overlay refilling
   assert.equal(PB.blocksPlayback(overlay), false);
   assert.equal(PB.shouldHardStop([main, overlay]), false);
 });
+await t('Play starts at exactly zero when the playhead is at the start', () => {
+  // The report: pressing Play at the beginning "does not start from the
+  // beginning" and the playhead has to be pushed forward by hand. The old rule
+  // only rewound at the very END of the timeline, so anything parked in the
+  // first fraction of a second played from wherever it was.
+  assert.equal(PB.playbackStartTime(0, 30), 0);
+  assert.equal(PB.playbackStartTime(0.004, 30), 0, 'a hair past zero still starts at zero');
+  assert.equal(PB.playbackStartTime(0.019, 30), 0);
+  assert.equal(PB.playbackStartTime(PB.PLAY_START_EPSILON, 30), 0);
+  // A negative or corrupt playhead must never be played from.
+  assert.equal(PB.playbackStartTime(-0.5, 30), 0, 'negative clamp');
+  assert.equal(PB.playbackStartTime(Number.NaN, 30), 0, 'NaN clamp');
+  assert.equal(PB.playbackStartTime(Number.POSITIVE_INFINITY, 30), 0, 'infinite clamp');
+});
+await t('Play from the end rewinds, and Play mid-clip resumes where it was', () => {
+  assert.equal(PB.playbackStartTime(30, 30), 0, 'at the end -> rewind');
+  assert.equal(PB.playbackStartTime(29.99, 30), 0, 'within the end slop -> rewind');
+  assert.equal(PB.playbackStartTime(12.5, 30), 12.5, 'mid-clip play must NOT jump to zero');
+  assert.equal(PB.playbackStartTime(0.5, 30), 0.5, 'past the start slop, keep the position');
+});
+await t('a degenerate timeline does not make Play start somewhere odd', () => {
+  assert.equal(PB.playbackStartTime(0, 0), 0, 'empty timeline');
+  assert.equal(PB.playbackStartTime(3, 0), 0);
+  assert.equal(PB.playbackStartTime(3, Number.NaN), 0);
+});
+await t('the opening-frame wait is only paid by a COLD clip', () => {
+  // Paying 700 ms unconditionally is why Play on a live picture looked dead;
+  // skipping it for a cold clip is what brought back the black opening.
+  assert.equal(PB.playStartBudgetMs(true), 0, 'warm: do not block the clock');
+  assert.equal(PB.playStartBudgetMs(false), PB.COLD_START_BUDGET_MS);
+  assert.ok(PB.COLD_START_BUDGET_MS > 0, 'cold still gets a real budget');
+});
 
 console.log('persistence.ts — saving that can be trusted');
 await t('autosave waits for the debounce, then writes', () => {
@@ -2722,6 +2786,35 @@ await t('an import larger than the free space is refused BEFORE copying', () => 
   assert.equal(PS.fitsBudget(46, tight).ok, false, 'just over the usable margin');
   // no estimate available = do not block the user
   assert.equal(PS.fitsBudget(1e9, null).ok, true);
+});
+await t('the editor relies on the same budget rule as the projects screen', () => {
+  // The editor's import path skipped the pre-flight check entirely, so a phone
+  // (much smaller per-origin quota than a desktop) copied a big clip for a
+  // minute and then failed at the last step — "media import does not work".
+  // Both call sites now share this one function; this asserts the SOURCE
+  // actually calls it, so the check cannot silently disappear again.
+  const editor = readFileSync(new URL('../src/mayocut/components/Editor.tsx', import.meta.url), 'utf8');
+  // Scope to the editor's own import handler: `importFiles` is also called
+  // elsewhere (stock assets, a single-file overlay), so a whole-file search
+  // would pass without the handler ever being fixed.
+  const start = editor.indexOf('async function onImport(files');
+  assert.ok(start > 0, 'the editor still has an onImport handler');
+  const handler = editor.slice(start, editor.indexOf('// ------------------------------------------------------------- media delete', start));
+  assert.match(handler, /fitsBudget\(need, await storageUsage\(\)\)/, 'pre-flight check present');
+  assert.ok(
+    handler.indexOf('fitsBudget(') < handler.indexOf('await importFiles('),
+    'the check has to run BEFORE the copy, or it is pure theatre',
+  );
+  assert.match(handler, /for \(const \{ sourceFile, \.\.\.item \} of items\)/, 'per-file writes, not Promise.all');
+  assert.ok(
+    !/await Promise\.all\(items\.map\(\(\{ sourceFile/.test(handler),
+    'a batch Promise.all lost every stored file when one write hit quota',
+  );
+  assert.match(handler, /writeFailures/, 'and the failures are named to the user');
+  assert.ok(
+    handler.includes('storedIds.includes(item.id)'),
+    'the success message must describe only files that were really stored',
+  );
 });
 await t('saved-vs-actual comparison catches a write that did not land', () => {
   const p = { id: 'p1', updatedAt: 5, main: [1], tracks: [1, 2] };

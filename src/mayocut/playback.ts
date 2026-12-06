@@ -152,3 +152,43 @@ export function overlaySharesMainVideo(input: {
   if (!id) return false;
   return input.mainMediaIds.includes(id);
 }
+
+/**
+ * Where should Play start from, given the playhead?
+ *
+ * Play used to rewind only at the very end of the timeline
+ * (`t >= duration - 0.02`), so pressing Play while parked anywhere in the first
+ * fraction of a second simply started there — over a frame the user never
+ * asked for. Pressing Home then Play appeared to "not start from the
+ * beginning", and the transport could look stuck because the elapsed time was
+ * already tiny. Anything at (or effectively at) zero restarts at exactly zero.
+ *
+ * The 0.02 is the same slop the end-of-timeline check uses, so play-start and
+ * play-end agree on what "the boundary" means. A genuinely negative or
+ * non-finite `t` is clamped to 0 rather than played from a bad value.
+ */
+export const PLAY_START_EPSILON = 0.02;
+
+export function playbackStartTime(t: number, duration: number): number {
+  if (!Number.isFinite(t) || t <= PLAY_START_EPSILON) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (t >= duration - PLAY_START_EPSILON) return 0;
+  return t;
+}
+
+/**
+ * How long Play may spend waiting for the opening frame before the clock starts.
+ *
+ * This wait is what stopped the first third of a second playing over a black
+ * frame, so it has to stay for a COLD clip — one that has never produced a
+ * frame. But it used to run unconditionally for up to 700 ms, and pressing Play
+ * on a clip that was already showing a picture therefore looked like Play did
+ * nothing. A warm clip does not need the budget: it has frame data on screen
+ * already, and if a seek is in flight the loop holds the clock for the few
+ * frames that seek actually takes.
+ */
+export const COLD_START_BUDGET_MS = 700;
+
+export function playStartBudgetMs(hasOnlyWarmSources: boolean): number {
+  return hasOnlyWarmSources ? 0 : COLD_START_BUDGET_MS;
+}

@@ -5342,6 +5342,21 @@ function fmtDuration(sec) {
   const h = Math.floor(m / 60);
   return `${h} h ${m % 60} min`;
 }
+function exportSpan(opts, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const from = Number.isFinite(opts.from) ? Math.max(0, opts.from) : 0;
+  const requested = Number.isFinite(opts.to) ? opts.to : dur;
+  const to = Math.min(dur, requested);
+  if (!Number.isFinite(to) || to - from <= 0.05) return null;
+  return { from, to };
+}
+var GIF_MAX_SECONDS = 120;
+function gifSpanMs(requestedMaxSeconds, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const asked = Number.isFinite(requestedMaxSeconds) ? Math.max(0.5, requestedMaxSeconds) : Infinity;
+  const seconds = Math.min(GIF_MAX_SECONDS, asked, dur);
+  return { seconds, truncated: dur > seconds + 0.05 };
+}
 
 // src/mayocut/audio-fx.ts
 var AUDIO_FX = [
@@ -5721,6 +5736,17 @@ function overlaySharesMainVideo(input) {
   const id = input.overlayMediaId;
   if (!id) return false;
   return input.mainMediaIds.includes(id);
+}
+var PLAY_START_EPSILON = 0.02;
+function playbackStartTime(t, duration) {
+  if (!Number.isFinite(t) || t <= PLAY_START_EPSILON) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (t >= duration - PLAY_START_EPSILON) return 0;
+  return t;
+}
+var COLD_START_BUDGET_MS = 700;
+function playStartBudgetMs(hasOnlyWarmSources) {
+  return hasOnlyWarmSources ? 0 : COLD_START_BUDGET_MS;
 }
 
 // src/mayocut/proxy.ts
@@ -6933,8 +6959,11 @@ var Engine = class {
     if (this.playing) return;
     if (this.duration() === 0) return;
     await this.ensureAudio();
-    if (this.t >= this.duration() - 0.02) this.t = 0;
-    await this.awaitFrameFor(this.t, 700);
+    this.t = playbackStartTime(this.t, this.duration());
+    this.syncElements(true);
+    this.onTime?.(this.t);
+    const cold = this.videosAwaitingFrame().length > 0;
+    await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
     this.lastNow = performance.now();
     this.lastPaintAt = 0;
@@ -10559,7 +10588,8 @@ var Engine = class {
     if (!this.canvas) throw new Error("Canvas not ready");
     const fps = Math.min(20, Math.max(6, opts.fps ?? 12));
     const maxSide = Math.min(720, Math.max(160, opts.maxSide ?? 480));
-    const maxSeconds = Math.min(120, Math.max(1, opts.maxSeconds ?? 20));
+    const span = gifSpanMs(opts.maxSeconds, this.duration());
+    const maxSeconds = span.seconds;
     const base = ASPECTS[this.project.aspect];
     const k = maxSide / Math.max(base.w, base.h);
     const W = Math.max(16, Math.round(base.w * k / 2) * 2);
@@ -10848,9 +10878,9 @@ var Engine = class {
    */
   async exportAudioWav(onProgress, opts = {}) {
     const sr = Math.min(48e3, Math.max(22050, opts.sampleRate ?? 44100));
-    const from = Math.max(0, opts.from ?? 0);
-    const to = Math.min(opts.to ?? this.duration(), 60 * 30);
-    if (to - from <= 0.05) throw new Error("Nothing to export \u2014 add media first");
+    const span = exportSpan(opts, this.duration());
+    if (!span) throw new Error("Nothing to export \u2014 add media first");
+    const { from, to } = span;
     const OCtor = window.OfflineAudioContext ?? window.webkitOfflineAudioContext;
     if (!OCtor) throw new Error("Offline audio rendering isn't available in this browser");
     const frames = Math.ceil((to - from) * sr);
