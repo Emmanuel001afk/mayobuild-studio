@@ -5795,6 +5795,20 @@ function seekCost(from, to, tolerance = 0.3) {
     needed
   };
 }
+function stallCause(states) {
+  const live = states.filter((s) => !s.videoBroken);
+  if (!live.length) return "unknown";
+  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
+  return "unknown";
+}
+var STALL_LOG_LIMIT = 40;
+function pushStall(log, entry) {
+  const next = log.length >= STALL_LOG_LIMIT ? log.slice(log.length - STALL_LOG_LIMIT + 1) : log.slice();
+  next.push(entry);
+  return next;
+}
 
 // src/mayocut/proxy.ts
 function sourceFor(consumer, originalUrl, proxyUrl) {
@@ -6463,6 +6477,14 @@ var Engine = class _Engine {
    * cleanup loop paused exactly the element being prepared.
    */
   warmSet = /* @__PURE__ */ new Set();
+  /** Set when the engine was created, so stall times read as "3.2 s in". */
+  createdAt = performance.now();
+  /** The wait in progress, and a bounded log of finished ones. */
+  stallOpen = null;
+  stallLog = [];
+  /** Fired when a wait starts (cause named) and when it ends (duration known). */
+  onStall;
+  onStallEnd;
   impulse = null;
   /**
    * Hit rectangles of the overlays drawn in the last draw() — canvas-space
@@ -7041,6 +7063,8 @@ var Engine = class _Engine {
   setBuffering(value) {
     if (this.buffering === value) return;
     this.buffering = value;
+    if (value) this.noteStallStart();
+    else this.noteStallEnd();
     this.onBufferingChange?.(value);
   }
   /** Only active visual sources can hold up the timeline. */
@@ -7428,6 +7452,50 @@ var Engine = class _Engine {
       if (rec.bufSrc) return true;
     }
     return false;
+  }
+  /**
+   * Which clips are on screen right now, and what state their decoders are in.
+   *
+   * Exposed so a stall can be REPORTED with its cause instead of guessed at.
+   */
+  activePlaybackStates() {
+    const out = [];
+    const sample = sampleTimeline(this.project, this.t);
+    for (const s of sample.main) {
+      const rec = this.els.get(s.clip.mediaId);
+      if (!rec || !(rec.el instanceof HTMLVideoElement)) continue;
+      out.push({
+        readyState: rec.el.readyState,
+        seeking: !!rec.seeking,
+        warm: !!rec.warm,
+        videoBroken: !!rec.videoBroken
+      });
+    }
+    return out;
+  }
+  /** Record the start of a wait, with its cause. Ends when buffering clears. */
+  noteStallStart() {
+    const cause = stallCause(this.activePlaybackStates());
+    const t = this.t;
+    const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
+    this.stallOpen = {
+      at: Math.round(performance.now() - this.createdAt),
+      cause,
+      clip: span?.clip.id ?? "\u2014"
+    };
+    this.onStall?.(cause, {
+      at: this.stallOpen.at,
+      cause,
+      clip: this.stallOpen.clip
+    });
+  }
+  noteStallEnd() {
+    if (!this.stallOpen) return;
+    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    this.stallLog = pushStall(this.stallLog, done);
+    this.stallOpen = null;
+    this.onStallEnd?.(done);
   }
   allActiveVideosCold() {
     const sample = sampleTimeline(this.project, this.t);

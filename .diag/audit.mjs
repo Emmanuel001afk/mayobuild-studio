@@ -2835,6 +2835,46 @@ await t('a stall cannot silence the edit — the hard stop checks for audio firs
     'the hard stop runs without checking whether anything is still audible',
   );
 });
+await t('a stall names its cause, because the three look identical on screen', () => {
+  // "It shows preparing at random" is unanswerable without this. A cold decoder,
+  // a seek that has not landed and plain re-buffering are completely different
+  // problems with completely different fixes, and the badge said only
+  // "Preparing video…" for all three.
+  const cold = { readyState: 0, seeking: false, warm: false, videoBroken: false };
+  const refill = { readyState: 1, seeking: false, warm: true, videoBroken: false };
+  const seeking = { readyState: 3, seeking: true, warm: true, videoBroken: false };
+  const fine = { readyState: 4, seeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([cold]), 'cold');
+  assert.equal(PB.stallCause([refill]), 'refill');
+  assert.equal(PB.stallCause([seeking]), 'seek');
+  // A seek outranks everything: while one is in flight, readyState is a lie.
+  assert.equal(PB.stallCause([cold, seeking]), 'seek');
+  // Cold outranks refill, because a never-loaded clip is the worse problem.
+  assert.equal(PB.stallCause([refill, cold]), 'cold');
+  // An undecodable clip never causes a stall, so it must not be blamed for one.
+  assert.equal(PB.stallCause([{ ...cold, videoBroken: true }]), 'unknown');
+  assert.equal(PB.stallCause([]), 'unknown');
+  assert.equal(PB.stallCause([fine]), 'unknown');
+  for (const c of ['cold', 'seek', 'refill', 'unknown']) {
+    assert.ok(PB.STALL_CAUSE_TEXT[c] && PB.STALL_CAUSE_TEXT[c].length > 5, `no text for ${c}`);
+  }
+});
+await t('the stall log is bounded, and the report is short and specific', () => {
+  let log = [];
+  for (let i = 0; i < PB.STALL_LOG_LIMIT + 25; i++) log = PB.pushStall(log, { at: i, cause: 'seek', clip: 'c', waited: 100 });
+  assert.equal(log.length, PB.STALL_LOG_LIMIT, 'bounded — a long edit must not grow it');
+  assert.equal(log[log.length - 1].at, PB.STALL_LOG_LIMIT + 24, 'keeps the NEWEST entries');
+  const dev = { tier: 'medium', previewCap: 1280, cores: 8, memoryGb: 4, platform: 'android', p95FrameMs: null };
+  const summary = PB.stallReportSummary([{ at: 1, cause: 'seek', clip: 'c', waited: 1500 }, { at: 2, cause: 'seek', clip: 'c', waited: 500 }], dev);
+  assert.match(summary, /2 stall/, 'counts them');
+  assert.match(summary, /2\.0 s waiting/, 'totals the waiting time');
+  assert.match(summary, /waiting for a seek to land/, 'names the cause in plain words');
+  assert.match(summary, /medium tier/, 'states the device tier');
+  assert.match(summary, /1280px/, 'and the preview cap, which is what makes a phone slow');
+  assert.match(summary, /android/);
+  // A user with no stalls is told so, not given an empty line.
+  assert.equal(PB.stallReportSummary([], dev), 'No stalls recorded.');
+});
 await t('a clip being warmed for the next cut is NEVER paused', () => {
   // The bug behind "it is always preparing the next video": the warm-up asked
   // the browser to load the incoming clip, and then the per-frame cleanup

@@ -1541,6 +1541,45 @@ What this does **not** fix: a backward seek, or a seek into a region the browser
 has not buffered, still needs a decode and cannot be instant. The difference is
 that it is now fast, silent, and honest instead of a stall with the sound cut.
 
+### "It shows preparing at random" — making it answerable (Stage 18)
+
+The report from a real preview session was that the badge appears at _random_
+moments mid-clip, not rhythmically at cuts. That is a different problem from
+Stage 17, and it is unanswerable from a description alone: three completely
+different things produce exactly the same badge.
+
+| Cause    | What it means                                         | What actually fixes it              |
+| -------- | ----------------------------------------------------- | ----------------------------------- |
+| `cold`   | a source has never produced a frame at this position  | pre-decode / smaller source / codec |
+| `seek`   | a seek was issued and the browser has not honoured it | fewer seeks, cheaper seeks          |
+| `refill` | the clip HAS played; this is ordinary re-buffering    | less decode load, proxy quality     |
+
+So the badge now names the cause — `Preparing video… — re-buffering mid-clip` —
+and the Export panel carries a **Copy report** button with a bounded log of what
+happened on that device: how many stalls, how long they totalled, which causes,
+and the device tier plus preview cap. That turns "it is random" into a sentence
+that can be acted on, from the phone that is actually failing, without guessing
+from a desk.
+
+The ranking inside `stallCause()` is deliberate and tested: **seek outranks
+everything** (while a seek is in flight, `readyState` lies), and **cold outranks
+refill** (a never-loaded clip is the worse problem). An undecodable clip is never
+blamed for a stall, because it cannot cause one.
+
+Two suspects this diagnostic will confirm or kill, both present in the code
+today and neither fixed yet:
+
+- **The 600 ms seek cap may be carrying the badge.** If a drifting clip is
+  seeked and the browser never fires `seeked`, the safety timer is the only thing
+  that clears `rec.seeking`, and `blocksPlayback()` holds the whole transport for
+  that entire 600 ms. A 1% rate error between the element and the clock triggers
+  a correction every ~30 s, so roughly one second in three would be spent
+  "preparing". If the report says `seek`, this is it.
+- **The grade/filter path is per-frame work proportional to pixels.** It follows
+  the device preview cap (1920 / 1280 / 960 by tier), so a low-tier phone in the
+  APK gets a different experience for the same clip. If the report says `refill`
+  and the tier is `low`, that is the direction to look.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

@@ -359,3 +359,93 @@ export function seekCost(
     needed,
   };
 }
+
+/**
+ * Why the preview stopped to prepare, in words.
+ *
+ * The report that made this necessary: the badge flickered at what looked like
+ * random moments, and there was no way to tell from the outside whether the
+ * device was slow, the file was too big, or the app was doing it to itself.
+ *
+ * The three causes look identical on screen and are completely different
+ * problems. Naming them turns "it's random" into something fixable.
+ */
+export type StallCause =
+  /** a source has never produced a frame here — first play, or a codec problem */
+  | "cold"
+  /** we asked for a seek and are waiting for the browser to honour it */
+  | "seek"
+  /** the clip HAS played; this is ordinary re-buffering under load */
+  | "refill"
+  /** something else */
+  | "unknown";
+
+export function stallCause(states: VideoPlaybackState[]): StallCause {
+  const live = states.filter((s) => !s.videoBroken);
+  if (!live.length) return "unknown";
+  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
+  return "unknown";
+}
+
+export const STALL_CAUSE_TEXT: Record<StallCause, string> = {
+  cold: "first frame not decoded yet",
+  seek: "waiting for a seek to land",
+  refill: "re-buffering mid-clip",
+  unknown: "waiting",
+};
+
+/** Human-readable device description, for a bug report the user can send. */
+export interface DeviceSummary {
+  tier: string;
+  previewCap: number;
+  cores: number | null;
+  memoryGb: number | null;
+  platform: string;
+  p95FrameMs: number | null;
+}
+
+export interface StallEntry {
+  /** ms since the engine was created */
+  at: number;
+  cause: StallCause;
+  /** nearest main clip being played, for a human to recognise */
+  clip: string;
+  /** how long the wait lasted, ms (filled in when it ends) */
+  waited?: number;
+}
+
+/**
+ * A tiny receipt of what happened, so "random" can be diagnosed from the user's
+ * own device instead of guessed at from a desk.
+ *
+ * Bounded on purpose: a long edit must not grow this without limit, and the
+ * newest entries are the ones worth keeping.
+ */
+export const STALL_LOG_LIMIT = 40;
+
+export function pushStall(log: StallEntry[], entry: StallEntry): StallEntry[] {
+  const next =
+    log.length >= STALL_LOG_LIMIT ? log.slice(log.length - STALL_LOG_LIMIT + 1) : log.slice();
+  next.push(entry);
+  return next;
+}
+
+/** The line a user can copy into a message. Short, and specific. */
+export function stallReportSummary(log: StallEntry[], device: DeviceSummary): string {
+  if (!log.length) return "No stalls recorded.";
+  const byCause = new Map<StallCause, number>();
+  let total = 0;
+  for (const e of log) {
+    byCause.set(e.cause, (byCause.get(e.cause) ?? 0) + 1);
+    total += e.waited ?? 0;
+  }
+  const parts = [...byCause.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([c, n]) => `${n}× ${STALL_CAUSE_TEXT[c]}`)
+    .join(", ");
+  const mem = device.memoryGb ? `, ${device.memoryGb} GB RAM` : "";
+  const cores = device.cores ? `, ${device.cores} cores` : "";
+  return `${log.length} stall(s), ${(total / 1000).toFixed(1)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
+}

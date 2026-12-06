@@ -62,7 +62,11 @@ import {
   overlaySharesMainVideo,
   playbackStartTime,
   playStartBudgetMs,
+  pushStall,
   seekCost,
+  stallCause,
+  type StallCause,
+  type StallEntry,
   shouldHardStop,
   shouldHoldLastFrame,
   warmTargets,
@@ -784,6 +788,14 @@ export class Engine {
    * cleanup loop paused exactly the element being prepared.
    */
   private warmSet = new Set<string>();
+  /** Set when the engine was created, so stall times read as "3.2 s in". */
+  private readonly createdAt = performance.now();
+  /** The wait in progress, and a bounded log of finished ones. */
+  private stallOpen: StallEntry | null = null;
+  stallLog: StallEntry[] = [];
+  /** Fired when a wait starts (cause named) and when it ends (duration known). */
+  onStall?: (cause: StallCause, entry: StallEntry) => void;
+  onStallEnd?: (entry: StallEntry) => void;
   private impulse: AudioBuffer | null = null;
 
   /**
@@ -1492,6 +1504,8 @@ export class Engine {
   private setBuffering(value: boolean) {
     if (this.buffering === value) return;
     this.buffering = value;
+    if (value) this.noteStallStart();
+    else this.noteStallEnd();
     this.onBufferingChange?.(value);
   }
 
@@ -1941,6 +1955,53 @@ export class Engine {
       if (rec.bufSrc) return true;
     }
     return false;
+  }
+
+  /**
+   * Which clips are on screen right now, and what state their decoders are in.
+   *
+   * Exposed so a stall can be REPORTED with its cause instead of guessed at.
+   */
+  private activePlaybackStates(): VideoPlaybackState[] {
+    const out: VideoPlaybackState[] = [];
+    const sample = sampleTimeline(this.project, this.t);
+    for (const s of sample.main) {
+      const rec = this.els.get(s.clip.mediaId);
+      if (!rec || !(rec.el instanceof HTMLVideoElement)) continue;
+      out.push({
+        readyState: rec.el.readyState,
+        seeking: !!rec.seeking,
+        warm: !!rec.warm,
+        videoBroken: !!rec.videoBroken,
+      });
+    }
+    return out;
+  }
+
+  /** Record the start of a wait, with its cause. Ends when buffering clears. */
+  private noteStallStart() {
+    const cause = stallCause(this.activePlaybackStates());
+    const t = this.t;
+    const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
+    this.stallOpen = {
+      at: Math.round(performance.now() - this.createdAt),
+      cause,
+      clip: span?.clip.id ?? "—",
+    };
+    this.onStall?.(cause, {
+      at: this.stallOpen.at,
+      cause,
+      clip: this.stallOpen.clip,
+    });
+  }
+
+  private noteStallEnd() {
+    if (!this.stallOpen) return;
+    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    this.stallLog = pushStall(this.stallLog, done);
+    this.stallOpen = null;
+    this.onStallEnd?.(done);
   }
 
   private allActiveVideosCold(): boolean {

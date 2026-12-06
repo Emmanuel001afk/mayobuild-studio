@@ -89,7 +89,12 @@ import {
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
 import { gifSpanMs } from "../export-plan";
-import { showPreparingBadge } from "../playback";
+import {
+  showPreparingBadge,
+  STALL_CAUSE_TEXT,
+  stallReportSummary,
+  type StallCause,
+} from "../playback";
 import { findSharedSourceConflicts, makeRenderPlan } from "../timeline";
 import { Timeline } from "./Timeline";
 import { Inspector } from "./Inspector";
@@ -264,6 +269,18 @@ export function Editor({
    */
   const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null);
   const [badgeClock, setBadgeClock] = useState(0);
+  /**
+   * Why the preview last stopped. The badge used to say only "Preparing video…",
+   * which is indistinguishable between "first frame not decoded", "waiting for a
+   * seek" and "re-buffering mid-clip" — three different problems. Naming the cause
+   * is what makes a report from a phone actionable instead of "it is random".
+   */
+  const [lastStallCause, setLastStallCause] = useState<StallCause | null>(null);
+  /**
+   * The receipt of stalls this session, for the user to copy when reporting a
+   * problem. Kept in the engine (bounded) and mirrored here for the panel.
+   */
+  const [stallReport, setStallReport] = useState<string>("");
   const [selection, setSelection] = useState<Selection>(null);
   const [pps, setPps] = useState(48); // pixels per second (zoom)
   const [loop, setLoop] = useState(true);
@@ -443,6 +460,24 @@ export function Editor({
     eng.onBufferingChange = (v) => {
       setBuffering(v);
       setWaitStartedAt(v ? performance.now() : null);
+    };
+    eng.onStall = (cause) => setLastStallCause(cause);
+    eng.onStallEnd = () => {
+      setLastStallCause(null);
+      const d = device();
+      setStallReport(
+        stallReportSummary(eng.stallLog, {
+          tier: d.tier,
+          previewCap: d.limits.previewMaxSide,
+          cores: typeof navigator !== "undefined" ? (navigator.hardwareConcurrency ?? null) : null,
+          memoryGb:
+            typeof navigator !== "undefined"
+              ? ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null)
+              : null,
+          platform: d.platform,
+          p95FrameMs: null,
+        }),
+      );
     };
     eng.onVersion = () => {
       setDrawVersion((v) => v + 1);
@@ -4040,6 +4075,25 @@ export function Editor({
                           ? nativeExportInfo.reason
                           : "For simple video cuts and audio tracks. Saves to a location you choose; the standard exporter remains available."}
                   </p>
+                </div>
+              )}
+              {stallReport && (
+                <div className="rounded border border-border p-2 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Preview stalls this session</span>
+                    <button
+                      className="text-xs border rounded px-2 py-0.5 hover:border-cyan-400"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(stallReport).then(
+                          () => toast.success("Copied — paste it into your message"),
+                          () => toast.error("Could not copy; select the text instead"),
+                        );
+                      }}
+                    >
+                      Copy report
+                    </button>
+                  </div>
+                  <p className="text-muted-foreground break-words">{stallReport}</p>
                 </div>
               )}
               {exportFmt !== "png" && exportFmt !== "wav" && (
