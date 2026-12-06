@@ -2,17 +2,17 @@
 
 MayoCut is a CapCut-style video editing platform built **into** Mayobuild Studio.
 Its defining rule: **the user's device is the database.** No Supabase, no backend,
-no account and no internet connection are needed to edit. AI is *optional and
-assistive* — when AI is unavailable the platform is still 100% usable.
+no account and no internet connection are needed to edit. AI is _optional and
+assistive_ — when AI is unavailable the platform is still 100% usable.
 
 ## Where it lives
 
-| Surface | What you get |
-| --- | --- |
-| Web — `/mayocut` | Full editor in the browser (Chrome/Edge/Android Chrome). Installable PWA (Add to Home screen) with offline shell. |
-| Windows — `.exe` | Electron build (`desktop/`) of the exact same editor, wrapped by electron-builder as an NSIS installer. |
-| Android — `.apk` | Capacitor build (`android/`) of the same static shell. Side-loadable APK. |
-| Downloads page — `/downloads` | Central page hosting the EXE/APK links (GitHub Releases) + PWA install help. |
+| Surface                       | What you get                                                                                                      |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Web — `/mayocut`              | Full editor in the browser (Chrome/Edge/Android Chrome). Installable PWA (Add to Home screen) with offline shell. |
+| Windows — `.exe`              | Electron build (`desktop/`) of the exact same editor, wrapped by electron-builder as an NSIS installer.           |
+| Android — `.apk`              | Capacitor build (`android/`) of the same static shell. Side-loadable APK.                                         |
+| Downloads page — `/downloads` | Central page hosting the EXE/APK links (GitHub Releases) + PWA install help.                                      |
 
 ## Feature set (v0.8)
 
@@ -23,7 +23,7 @@ right, full-width timeline along the bottom.
 
 - **Tabbed asset library** (9 categories) — Media · Audio · Text · Stickers ·
   Effects · Transitions · Filters · Adjust · Captions, each a scrollable grid of
-  *actionable* cards. Cards show a real miniature of the effect (a live CSS
+  _actionable_ cards. Cards show a real miniature of the effect (a live CSS
   filter over a sample scene, a moving arrow for a movement, a gradient swatch
   that slides/wipes in the right axis for a transition) rather than a uniform
   placeholder.
@@ -37,6 +37,7 @@ right, full-width timeline along the bottom.
   component, so phone users see the same 27 transitions and 54 looks.
 
 **Timeline & clips**
+
 - **Multi-track timeline** — main video lane + Text / Overlay / Audio lanes, per-lane
   hide, and mute/solo on the audio lane
 - **Clips** — trim by dragging either edge (fixed: the right handle used to collapse a
@@ -50,6 +51,7 @@ right, full-width timeline along the bottom.
 - **Reverse** — frame-stepped playback (audio muted, as CapCut does)
 
 **Look**
+
 - **Filters** — **54 presets** grouped into Clean / Film / Warm-cool / Neon / Mono / Trending
   (Kodachrome, Portra 400, Bleach Bypass, Cyanotype, Cyberpunk, Mono High, …)
 - **Adjust** — Brightness, Contrast, Saturation, Hue, **Temperature, Tint, Fade,
@@ -83,6 +85,7 @@ whip pan ←→, dolly in/out, tilt-shift, earthquake, orbit — plus **keyframe
 x/y/scale/rotation/opacity for every clip**.
 
 **Audio**
+
 - Layered music/SFX/voiceover with volume, fade in/out, per-clip mute
 - **Reverb, echo and pitch** FX; named voice presets
 - **Voice shaping** — bass / mid / treble EQ per clip + a one-tap "voice enhance"
@@ -93,6 +96,7 @@ x/y/scale/rotation/opacity for every clip**.
 - Beat detection → **beat markers drawn on the ruler** → split at every beat
 
 **Export**
+
 - **MP4 (H.264 + AAC via WebCodecs when the device exposes AAC encoding)**, **WebM (VP9/Opus)**, **animated GIF**,
   **PNG still**, **WAV (full stereo mix)**
 - 24/30/60 fps, 1080p / 4K, quality ladder; per-device caps with an explanation
@@ -100,15 +104,18 @@ x/y/scale/rotation/opacity for every clip**.
 - Finished exports are kept in an on-device library with **inline preview**
 
 **Editing workspace**
+
 - Desktop tool shelf separates Media, Audio, Text, Stickers, Effects, Filters, Transitions, Captions and AI Studio while keeping the central preview, timeline and context-sensitive inspector in place
 - Main clips and image/video overlays support horizontal and vertical mirroring; crop/framing, scale, position and rotation remain available in the inspector
 
 **Media compatibility**
+
 - Imports common video containers (MP4, MOV, M4V, WebM, MKV, AVI, 3GP, FLV, MPEG/TS variants and others), then probes for a real decoded frame instead of trusting the filename extension
 - Container support is not codec support: MP4/MOV files may contain HEVC/H.265, which some browsers/WebViews cannot decode. The importer checks for a decoded frame and best-effort identifies common codec markers (HEVC, H.264, AV1, VP9, VP8); unsupported media is clearly flagged instead of silently added as a blank clip. The portable interchange target is MP4 with H.264 video and AAC audio
 - Preview loads active video sources on demand, not every source in the project at once; preview compositing is capped at 30 fps and timeline React updates at 15 fps to reduce playback overhead
 
 **Platform**
+
 - **8 canvas formats** — 9:16, 4:5, 1:1, 16:9, 3:4, 4:3, 2:3, 21:9
 - **Projects** — auto-saved to IndexedDB, thumbnails, rename/duplicate/delete
 - **Media library** — videos/photos/music stored as blobs on-device
@@ -154,6 +161,7 @@ overlapping transition frames, per-clip `ctx.filter` chains, text and overlays.
 Preview and export share the identical compositor, so WYSIWYG is exact.
 
 **Export.** Four paths, all client-side:
+
 - **MP4** — WebCodecs `VideoEncoder` (H.264) + `AudioEncoder` (AAC) muxed by
   `mp4-muxer`, with a ScriptProcessor bridge from the WebAudio graph.
 - **WebM** — `canvas.captureStream()` + `MediaStreamAudioDestinationNode`
@@ -185,13 +193,13 @@ fixtures, and so preview, export and the native ports cannot drift apart.
 
 `resolveComposition(project, t)` returns:
 
-| field | meaning |
-|---|---|
-| `main` | 1 layer, or 2 while a transition runs, each with `src`, `rate`, `alpha`, `gain` |
-| `transition` | kind, 0..1 progress, and both layers |
-| `overlays` | live text / sticker / video / audio overlays with their local time |
-| `audioOverlays` | the audible subset (used by the mixer) |
-| `empty` | nothing visible or audible — an explicit black gap |
+| field           | meaning                                                                         |
+| --------------- | ------------------------------------------------------------------------------- |
+| `main`          | 1 layer, or 2 while a transition runs, each with `src`, `rate`, `alpha`, `gain` |
+| `transition`    | kind, 0..1 progress, and both layers                                            |
+| `overlays`      | live text / sticker / video / audio overlays with their local time              |
+| `audioOverlays` | the audible subset (used by the mixer)                                          |
+| `empty`         | nothing visible or audible — an explicit black gap                              |
 
 `requiredMediaAt(project, t)` lists the media that must be loaded for that
 instant; the transport pre-warms it.
@@ -228,7 +236,7 @@ for f in 0..totalFrames:
   encode(canvas, timestamp = f * frameDurationUs)
 ```
 
-Wall-clock is irrelevant, so a slow phone produces the *same file* as a fast
+Wall-clock is irrelevant, so a slow phone produces the _same file_ as a fast
 laptop — just later. No dropped frames, no half-seeked blanks, no audio drift.
 
 Audio is rendered **offline and up front** (`renderOfflineAudioTrack` →
@@ -238,6 +246,7 @@ the file exactly as it does in the preview. The old real-time recorder sampled a
 live audio graph and had no such guarantee.
 
 Fallbacks, in order:
+
 1. `exportMP4Stepped` — frame-accurate H.264 + AAC (needs WebCodecs).
 2. `exportMP4` — real-time WebCodecs, still muxes audio.
 3. `exportMedia` — real-time `MediaRecorder` (WebM).
@@ -247,7 +256,7 @@ frame-stepped path, for the browsers that cannot encode H.264.
 
 ### Frame-stepped WebM (Stage 3b)
 
-Safari and Firefox have no H.264 *encoder*, so they used to fall all the way to
+Safari and Firefox have no H.264 _encoder_, so they used to fall all the way to
 the real-time recorder and inherit its dropped frames. `exportWebmStepped` closes
 that gap with the same loop shape as the MP4 path:
 
@@ -281,7 +290,7 @@ frame-exactness in WebM rather than a degraded real-time capture.
 
 ### Measuring before promising (Stage 3)
 
-Frame-stepping is *correct*, but correct is not the same as fast, and a phone is
+Frame-stepping is _correct_, but correct is not the same as fast, and a phone is
 not a laptop. Rather than guess, the export dialog measures:
 
 - `measureThroughput(sampleFrames = 12)` renders a handful of real frames
@@ -304,7 +313,7 @@ makes the measurement instead of the README making the claim.
 A 4K phone clip costs a full decode per seek. Proxies fix the scrubbing without
 touching the output:
 
-- `proxy.ts` (pure policy) decides *whether* a proxy is worth building: source
+- `proxy.ts` (pure policy) decides _whether_ a proxy is worth building: source
   taller than 720p, or — when the height is unknown — a file over 80 MB.
   `proxySize()` computes an even-dimension 720p-class size for the same aspect.
 - `proxy-build.ts` builds it using only the platform: a detached `<video>`
@@ -327,7 +336,7 @@ The resolver and the Project JSON are the contract between platforms:
 
 - **web** — TypeScript, `Engine` renders to canvas, WebAudio for sound.
 - **Android / desktop (Electron)** — can run the same JSON through a native
-  renderer; they are *not* limited to what the browser exposes.
+  renderer; they are _not_ limited to what the browser exposes.
 
 A native engine is a separate stage. Anything bundled for it needs its licences
 reviewed (decoders are usually LGPL/GPL or patent-encumbered, unlike the
@@ -372,7 +381,7 @@ the platform already ships.
 **1 + 2 — Audio effects, with proxies when absent.** `src/mayocut/audio-fx.ts`
 holds sixteen one-tap effects (echo, reverb, room, stadium, cave, chipmunk,
 deep, telephone, radio, lo-fi, robot, underwater, megaphone, whisper, vinyl) as
-*pure recipes* — a rate, a gain, a list of biquads, an optional delay, an
+_pure recipes_ — a rate, a gain, a list of biquads, an optional delay, an
 optional convolver length, an optional ring-mod frequency. A recipe can be
 asserted on in node, which a hand-wired node graph cannot: "telephone" really is
 band-limited, and "none" really is dry.
@@ -381,7 +390,7 @@ band-limited, and "none" really is dry.
   an `OfflineAudioContext`. That is the whole point: **preview and export call
   the same function**, so an effect cannot sound different in the file.
 - Reverb impulses are generated, not bundled: seeded deterministic noise, so an
-  export matches the preview *and* two exports of the same project match each
+  export matches the preview _and_ two exports of the same project match each
   other. (The old `makeImpulse` used `Math.random()`; it now delegates to this
   one.)
 - Preview swaps effects only when the id actually changes — rebuilding every
@@ -389,9 +398,9 @@ band-limited, and "none" really is dry.
 - Pitch effects change clip length, so `audioFxDurationScale()` exposes the
   factor and the offline scheduler uses the same rate for the source.
 
-**3 — A library of stock pictures *and* video.** `src/mayocut/stock.ts`
+**3 — A library of stock pictures _and_ video.** `src/mayocut/stock.ts`
 generates eleven assets on the device: green screen, blue screen, white and
-black blanks, soft-blur and studio backdrops, paper texture, plus *video*
+black blanks, soft-blur and studio backdrops, paper texture, plus _video_
 assets (light leak, bokeh drift, dust, countdown leader). Every one is a `draw`
 function — pure maths over a canvas — so there is nothing to download and
 nothing to license. A generated asset is stored in IndexedDB and enters the
@@ -399,12 +408,12 @@ timeline through the same pipeline as an imported file.
 
 **4 — Stickers, including video stickers.** The emoji set now has tags, so
 "fire" finds 🔥 and "money" finds 💰. Searching also reaches the stock assets,
-so a *video* sticker (a light leak, a dust drift) is one search away instead of a
+so a _video_ sticker (a light leak, a dust drift) is one search away instead of a
 hidden capability. A generated clip is placed full-frame with a Screen blend,
 because a light leak sized like a photo is useless.
 
-That was only half the job, and Stage 3e finishes it: see *Emoji are not
-stickers* below.
+That was only half the job, and Stage 3e finishes it: see _Emoji are not
+stickers_ below.
 
 **5 — Adjustment graphs and curves.** `src/mayocut/curves.ts` implements RGB and
 per-channel tone curves with **monotone** cubic interpolation
@@ -413,9 +422,9 @@ detail: a plain Catmull-Rom overshoots between close control points, and that
 overshoot is the bright halo people use a curve to remove. The audit pins this
 down with a control-point shape (`0, 0, 0, 0.1, 0.9`) where an unclamped spline
 dips below black and the monotone one does not. `CurveEditor.tsx` is a real
-draggable graph whose drawn line *is* the LUT that gets applied.
+draggable graph whose drawn line _is_ the LUT that gets applied.
 
-**6 — Landscape ↔ portrait.** `rotateOrientation(dir)` turns the canvas *and*
+**6 — Landscape ↔ portrait.** `rotateOrientation(dir)` turns the canvas _and_
 carries the framing with it: every positioned overlay is rotated across the
 diagonal (`x' = -s·y`, `y' = s·x`) rather than dumped at the centre. Rotating
 only the canvas would silently re-frame everything the user had placed.
@@ -428,7 +437,7 @@ with a hue, saturation and luminance offset. Bands use **triangular falloff to
 the neighbouring midpoints**, so a pixel halfway between red and orange gets
 half of each. A hard cut at the band edge would put a visible seam through any
 gradient — the audit pins this with a pixel 7° off green's centre and asserts it
-is *partly*, not fully, desaturated.
+is _partly_, not fully, desaturated.
 
 Two deliberate limits: a band can rotate hue by at most **30°**, so red can
 never be turned into blue; and fully desaturated pixels are skipped, because a
@@ -470,18 +479,18 @@ alpha. An **animated sticker** (CapCut's animated stickers, Telegram's WEBM
 stickers) is a real clip with a duration and a loop. CapCut keeps all three apart
 and so does `src/mayocut/sticker-kinds.ts`.
 
-| kind | what it is | default entrance | default size |
-| --- | --- | --- | --- |
-| `emoji` | one Unicode character | `none` — characters do not wobble | 170 |
-| `graphic` | drawn symbol / shape | `pop` — a sticker with no entrance looks like a bug | 200 |
-| `video` | generated clip | `none` — its movement *is* the footage | 260 |
+| kind      | what it is            | default entrance                                    | default size |
+| --------- | --------------------- | --------------------------------------------------- | ------------ |
+| `emoji`   | one Unicode character | `none` — characters do not wobble                   | 170          |
+| `graphic` | drawn symbol / shape  | `pop` — a sticker with no entrance looks like a bug | 200          |
+| `video`   | generated clip        | `none` — its movement _is_ the footage              | 260          |
 
 The panel now shows the five category chips CapCut exposes (Emoji, Graphics,
 Shapes, Text, Animated) with a one-line explanation of each, and every category
 has assets — a chip that opens an empty grid is a lie.
 
 The subtle part is naming. `isEmojiOverlay` decides "is this an emoji?" with
-`\p{Extended_Pictographic}`, but it first strips the *decorators* — ZWJ, the
+`\p{Extended_Pictographic}`, but it first strips the _decorators_ — ZWJ, the
 variation selectors, skin-tone modifiers, regional indicators, enclosing keycap
 — because `👍🏽` and `👨‍👩‍👧` are clusters, not single pictographs, and a bare
 regex would reject them. Flags are checked before stripping, since the two
@@ -543,7 +552,7 @@ browser's job and remains unverified here.
 ### Fonts, and making the preview actually play (Stage 3g)
 
 **The font list was a dropdown of ten names you could not see.** A `<select>` can
-list a font but cannot *show* it, which is the only thing that matters when
+list a font but cannot _show_ it, which is the only thing that matters when
 choosing a face — "Condensed" means nothing until you see the letters. The
 picker now renders every row in its own family, so the list is the preview.
 
@@ -554,7 +563,7 @@ fallback, and make an export differ from the preview. Every entry names a real
 font on at least one platform and degrades to something legible on the rest.
 
 **A bug fell out of this.** `fontCss()` only searched the ten built-in stacks, so
-choosing an *imported* font silently rendered the default family on the canvas
+choosing an _imported_ font silently rendered the default family on the canvas
 while the label said otherwise. The canvas now resolves through the project's
 imported fonts, and the audit pins it: resolving an imported family must return
 that family, not the default stack.
@@ -566,12 +575,12 @@ came out at 0.1–0.6 ms, i.e. **not the problem**, which killed the optimisatio
 had assumed was needed. What the bench found instead was the per-frame grade:
 
 | pass, 1280×720 | before | after |
-| --- | --- | --- |
-| HSL, 1 band | 279 ms | 20 ms |
-| HSL, 4 bands | 459 ms | 49 ms |
-| vignette | 70 ms | 8 ms |
-| sharpen | 20 ms | 15 ms |
-| full stack | 115 ms | 37 ms |
+| -------------- | ------ | ----- |
+| HSL, 1 band    | 279 ms | 20 ms |
+| HSL, 4 bands   | 459 ms | 49 ms |
+| vignette       | 70 ms  | 8 ms  |
+| sharpen        | 20 ms  | 15 ms |
+| full stack     | 115 ms | 37 ms |
 
 At 279 ms per frame the HSL panel — which I shipped in the previous stage — was
 a preview that could not play. The fixes are all "stop recomputing what is
@@ -604,40 +613,40 @@ Two reports, and neither was what it looked like.
 play loop asked, every frame, whether any active video was "not ready", and
 stopped the clock while it waited. It counted two normal states as not-ready:
 re-buffering mid-clip (`readyState < 2`, which a healthy clip does constantly)
-and a seek in flight. The loop also *issues* seeks, to correct drift — so under
+and a seek in flight. The loop also _issues_ seeks, to correct drift — so under
 load it would ask for a seek, see the seek, and pause everything, which on some
 browsers cancels the pending seek. The condition then never cleared: a freeze at
 the start, a resumed second, another freeze, and the clip dying near the end.
 
 The rule now tells three genuinely different situations apart, in `playback.ts`:
 
-| what is happening | before | now |
-| --- | --- | --- |
-| the clip has never produced a frame | hold | hold — nothing can be shown |
-| a seek we asked for is in flight | hold | hold, bounded by a 600 ms timer |
+| what is happening                    | before              | now                                                     |
+| ------------------------------------ | ------------------- | ------------------------------------------------------- |
+| the clip has never produced a frame  | hold                | hold — nothing can be shown                             |
+| a seek we asked for is in flight     | hold                | hold, bounded by a 600 ms timer                         |
 | a warm clip dips to `readyState < 2` | hold **everything** | keep playing: a stale frame for a few ms beats a freeze |
-| the only clip cannot decode at all | hold | never hold; its audio still plays |
+| the only clip cannot decode at all   | hold                | never hold; its audio still plays                       |
 
-The transport only hard-stops when *every* element on screen is cold, and the
+The transport only hard-stops when _every_ element on screen is cold, and the
 playing drift tolerance went from 0.2 s to 0.3 s so ordinary jitter stops
 triggering a corrective seek on every frame. Broken and cold are both tested.
 
 **"Everything I imported disappears when I close the platform."** Not one bug —
 three, all producing an empty library:
 
-1. *Writes were never checked.* `await db.putMedia(...)` rejecting meant the item
+1. _Writes were never checked._ `await db.putMedia(...)` rejecting meant the item
    was not stored, but the failure was logged and a success toast shown anyway.
    An import now waits for each write, counts what actually landed, and names the
    files that did not.
-2. *The last edits were never written.* Autosave debounced 1200 ms from the last
+2. _The last edits were never written._ Autosave debounced 1200 ms from the last
    edit, and the only flush was a React effect cleanup — which does not run when
    a phone kills a backgrounded tab. There is now a 6 s ceiling (so a long drag
    still reaches the disk), and `pagehide` / `visibilitychange` flush for the case
    React never gets to run. A failed save raises a banner with a retry and an
    export button, instead of vanishing into a console.
-3. *Nothing told the user the store was at risk.* A refused `persist()` grant and
+3. _Nothing told the user the store was at risk._ A refused `persist()` grant and
    a quota exhausted mid-import both looked like success. Large imports are now
-   checked against free space *before* the copy starts, and the reason a write
+   checked against free space _before_ the copy starts, and the reason a write
    failed is translated into something actionable (`persistence.ts`).
 
 Worth stating plainly: **these fixes make loss unlikely and visible, not
@@ -656,8 +665,8 @@ the new rules and the audit caught all six. The close-path test needed three
 attempts: the first waited seven seconds and read the store (that tests the
 debounce, not closing), the second clicked a control that did not exist and was
 rescued by a mount-time autosave. Both **passed with the fix deleted**. The
-version that shipped asserts the control exists, asserts that *no timer had
-saved yet* when the page closed, and reads back before the debounce could fire —
+version that shipped asserts the control exists, asserts that _no timer had
+saved yet_ when the page closed, and reads back before the debounce could fire —
 it fails when the `pagehide` listener is removed, which is the only property
 worth having in such a test.
 
@@ -668,7 +677,7 @@ emoji, and the same for effects and transitions — look up what people actually
 use, not something plain".
 
 **The filters were blank.** Not plain — blank. `FilterPreview` applied the CSS
-filter to an empty absolutely-positioned div layered *over* the artwork, so every
+filter to an empty absolutely-positioned div layered _over_ the artwork, so every
 tile in the grid rendered as an unmodified grey square. The one thing the request
 asked for was the one thing that was broken. The filter now wraps the picture,
 and the picture shows skin tones and foliage, because those are what a colour
@@ -681,7 +690,7 @@ Clean Girl, K-Drama, and film stocks by name — Portra 400, Fuji 400H, Cinestil
 800T, Kodachrome, Bleach Bypass, Teal & Orange, Super 8, VHS 1998. There is a
 search box that matches tags as well as names ("teal", "kdrama", "vhs").
 
-Crucially a look is now more than a CSS filter. The ones that read as *finished*
+Crucially a look is now more than a CSS filter. The ones that read as _finished_
 carry a finish layer: a blend-mode tint a filter stack cannot reach, monochrome
 grain (generated once, tiled, deterministic so preview and export agree), a
 vignette, and for the tape/instant looks a burnt-in caption. The preview tile
@@ -700,13 +709,13 @@ sticker panel already read `stickers.ts`; the Library panel rendered a local
 40-emoji array with no graphics and no words. Two lists, one a third the size,
 disagreeing about what a sticker is. Both read one catalogue now.
 
-| | before | after |
-| --- | --- | --- |
-| emoji | 43 | 147 |
-| graphics | 24 | 68 |
-| word stickers | 14 | 40 |
-| shapes | 12 | 12 |
-| **total** | **93** | **267** |
+|               | before | after   |
+| ------------- | ------ | ------- |
+| emoji         | 43     | 147     |
+| graphics      | 24     | 68      |
+| word stickers | 14     | 40      |
+| shapes        | 12     | 12      |
+| **total**     | **93** | **267** |
 
 All drawn from Unicode and primitives — no bundled art, no licence, no CDN, and
 razor-sharp at any size because they are text layers.
@@ -733,13 +742,13 @@ failures; smoke-editor 71 checks; fixture-bench 27/0. Twelve mutations were
 introduced and caught — but only after two gaps were closed:
 
 - Deleting the `paintFinish` call from `drawMainItem` left every test green. The
-  unit test proved `paintFinish` draws; nothing proved anyone *called* it. There
+  unit test proved `paintFinish` draws; nothing proved anyone _called_ it. There
   is now a wiring assertion. "The feature exists" and "the feature is on" are
   different claims.
 - The smoke test found filter cards by exact title, so when the card title became
   "Apply the <name> look" it silently matched nothing and I nearly "fixed" it by
   loosening a threshold. It also drove the first `input[aria-label="Search
-  filters"]` it found, which was in a detached, never-rendered panel — a test of
+filters"]` it found, which was in a detached, never-rendered panel — a test of
   nothing. Both now target the connected element.
 
 Honest limits: there is no browser in this environment, so nothing was verified
@@ -756,11 +765,11 @@ was built from what those editors actually ship rather than from guesswork.
 **Crop, zoom and rotate are geometry, not a filter.** `geometry.ts` holds a
 `FrameGeometry` — an anchor (`ax`, `ay`), an optional crop, a zoom and a
 rotation — and `coverSourceRect` turns it into the source rectangle to draw.
-The order matters and is the whole maths: cover the frame first, shrink *one*
+The order matters and is the whole maths: cover the frame first, shrink _one_
 axis to the crop, divide by the zoom, then offset by the anchor and clamp. A
 uniform zoom cannot change an aspect ratio, which is why crop is a separate
 field and `fillZoomForCrop` supplies the extra zoom to fill the frame again.
-The crop is applied at *every* `paintFit` call site — three of them — because
+The crop is applied at _every_ `paintFit` call site — three of them — because
 before that it survived until the moment a clip was graded and then vanished.
 `anchorFromDrag` inverts the drag so the picture follows the mouse rather than
 running away from it, and a test walks the whole anchor/zoom space to prove the
@@ -785,7 +794,7 @@ would call it fine.
 **Adjustment layers grade what is underneath them.** A band is an
 `OverlayClip` of kind `"adjustment"` on its own "Adjustment" track, carrying a
 grade (the same `FilterAdjust` every clip uses) and optionally a look. The
-important part is *where* it is drawn: after the main track, before the overlay
+important part is _where_ it is drawn: after the main track, before the overlay
 loop, and skipped by that loop. A band has no picture of its own, so drawing it
 as an overlay would put the grade on top of the text it is supposed to be
 grading. It ramps in and out over 250 ms so it can be eased across a scene
@@ -803,7 +812,7 @@ still reported +11.7 dB. That bug was found by a test asserting the audio
 actually got louder, not by the code looking wrong.
 
 Honest limits: there is no browser and no canvas backend in this environment, so
-the band's *pixels* are not verified. What is verified is the arithmetic
+the band's _pixels_ are not verified. What is verified is the arithmetic
 (geometry, ripple spans, LUFS, scope counts), the wiring (the band is drawn
 outside the overlay loop, the crop reaches all three call sites), and that a
 crop and a band survive a project round trip. The per-frame cost of a heavy
@@ -831,7 +840,7 @@ Three changes survived:
    sqrt left is the ramp lookup. The clear centre is `r < 0.55`, i.e.
    `r² < 0.3025`, which covers a rectangle — so whole rows and columns are
    dismissed with a comparison instead of a root. **36 % faster.**
-2. **temp/tint has its own loop.** Split-tone was `if (split > 0)` *inside* the
+2. **temp/tint has its own loop.** Split-tone was `if (split > 0)` _inside_ the
    per-pixel loop, so every frame paid that branch 921,600 times for a setting
    that never changes mid-frame. Hoisting it out: **36 % faster** for
    temperature and tint, **12 %** for split-tone.
@@ -852,7 +861,7 @@ in a `Float32Array` rounded the values enough to shift the ramp index and move
 six pixels by one level. It is `Float64Array` now, and a test fails if it
 changes back.
 
-Honest limit: the case with *every* effect on is still ~29 ms, which is under
+Honest limit: the case with _every_ effect on is still ~29 ms, which is under
 30 fps but not comfortably. Sharpen is the remaining cost and it needs a
 different approach (a separable two-pass blur); it has not been done.
 
@@ -865,7 +874,7 @@ was the one place the editor was strictly less expressive than both.
 
 **The curve belongs to the outgoing keyframe.** That is how both of those
 editors model it, and it is not the obvious choice: the tempting alternative is
-to store the ease on the *pair*, which then has two owners and no way to say
+to store the ease on the _pair_, which then has two owners and no way to say
 "ease into the third keyframe but leave the second alone". A keyframe now
 carries the ease that governs the segment after it.
 
@@ -878,8 +887,8 @@ The curves are CSS-style cubic Beziers solved the way the browser solves
 is not decoration: a control point at `x1 = x2 = 0` gives a zero derivative at
 `t = 0`, which is precisely the shape a "snap" preset has, and a naive Newton
 loop divides by ~0 there and returns nonsense. One real assertion caught me
-getting this backwards — I asserted the flat-start curve *lags* linear when in
-fact it *leads* it (with both x-handles at 0, the time axis is `x = t³`). The
+getting this backwards — I asserted the flat-start curve _lags_ linear when in
+fact it _leads_ it (with both x-handles at 0, the time axis is `x = t³`). The
 test was wrong; the maths was right.
 
 `hold` is deliberately not a Bezier. It is the discrete/stepped mode, where the
@@ -912,8 +921,8 @@ in a single multi-point curve editor.
 ### "Invalid timeline time", and why it killed the app (Stage 7)
 
 Reported from a phone: opening a project showed **"⚠ Mayobuild Studio failed to
-start — RangeError: Invalid timeline time"** and nothing else. Importing *before*
-opening a project worked; importing *inside* one did not.
+start — RangeError: Invalid timeline time"** and nothing else. Importing _before_
+opening a project worked; importing _inside_ one did not.
 
 **Both symptoms had one cause.** `projectDuration()` maxes over every overlay
 and audio clip as well as the main track. `mainClipDuration` had been hardened
@@ -940,7 +949,7 @@ clock. Importing before a project exists never touches the engine.
 1. `projectDuration()` treats a non-finite clip field as a clip of no length
    instead of letting it poison the sum.
 2. `Engine.seek()` clamps against a guaranteed-finite limit, and treats a
-   non-finite *request* as 0. `Math.max`/`Math.min` cannot be trusted to
+   non-finite _request_ as 0. `Math.max`/`Math.min` cannot be trusted to
    sanitise anything.
 3. `repairProject()` repairs a project **when it is loaded**, and the editor
    saves the repair back. Runtime clamping alone rescues nobody whose project is
@@ -962,7 +971,7 @@ from `seek` → `syncElements` → `sampleTimeline`; on the new code it lands on
 and the frame draws.
 
 **A testing lesson worth recording.** The first version of these tests asserted
-only that the duration was *finite*. Two mutations survived — including the
+only that the duration was _finite_. Two mutations survived — including the
 original bug — because `0` is finite, and the guards had collapsed the project
 to nothing rather than crashing. Asserting the **exact** duration (4 s, from a
 4 s main clip) turned them into real tests. A test that accepts "did not crash"
@@ -1011,7 +1020,7 @@ curves) rather than a second spline implementation: a property curve is a tone
 curve whose x axis is time.
 
 **A real bug found by the tests, not by reading.** `duplicateMainClip` spreads
-the clip (`{ ...src }`), which copies the *reference* to the curve object — so a
+the clip (`{ ...src }`), which copies the _reference_ to the curve object — so a
 duplicated clip shared its curves with the original and dragging a point on the
 copy silently moved the original. This is the third time a clone path has
 dropped or shared a nested field, so all three clone sites (duplicate, and both
@@ -1037,7 +1046,7 @@ one a feature that looked finished:
 
 1. **The pixel-grade path ignored grade curves.** `drawMainItem` built a
    `filterSource` with the curved brightness/contrast/saturation and gave it to
-   the CSS filter, but handed `drawMainGrade` the *raw* clip — and
+   the CSS filter, but handed `drawMainGrade` the _raw_ clip — and
    `gradePixels` reads `c.adjust` directly. So on any clip that also had a
    temperature, sharpen or vignette grade, an animated brightness was applied at
    the start of the clip and then froze. The CSS path animated, the pixel path
@@ -1047,7 +1056,7 @@ one a feature that looked finished:
    by the graph, and never applied — the worst failure mode, because the editor
    showed a curve that did nothing.
 3. **Overlay scale would have snapped stickers to one size.** An overlay's
-   `scale` is a *fraction of the frame* (a sticker is 0.5, not 1), so assigning
+   `scale` is a _fraction of the frame_ (a sticker is 0.5, not 1), so assigning
    a curve's absolute value would have resized every sticker the moment a curve
    was added. It is a multiplier on the clip's own scale, and that is now
    asserted with values where multiply and replace give different answers —
@@ -1067,8 +1076,8 @@ this graph, and curves are per clip rather than per track.
 
 ### A real rasteriser, and a claim of mine it disproved (Stage 10)
 
-Every stage until now ended with the same caveat: *no rasteriser in this
-environment, so the wiring is asserted but no pixel has been looked at.* That
+Every stage until now ended with the same caveat: _no rasteriser in this
+environment, so the wiring is asserted but no pixel has been looked at._ That
 caveat was hiding something.
 
 `@napi-rs/canvas` is a Skia-backed canvas that runs in plain node, so the engine
@@ -1085,7 +1094,7 @@ brightness froze whenever a pixel grade was present, and changed the call to
 pass a curved clip. The rasteriser showed `gradePixels` only ever reads
 temperature, tint, split-tone, sharpen and vignette — it has never read
 brightness, contrast or saturation. Those go through `ctx.filter`, which is
-assigned *before* the graded/ungraded branch, so both paths already had them.
+assigned _before_ the graded/ungraded branch, so both paths already had them.
 The change was a no-op and the regression it described did not exist.
 
 That is now corrected in the code, in the audit (which asserts the true reason
@@ -1093,7 +1102,7 @@ instead), and here. A wrong explanation in a comment is worse than no comment:
 it sends the next reader to fix something that is not broken.
 
 **Why the pixel tests needed their own mutation run.** The first version of the
-brightness check only asked *"is the end brighter than the start"* — and a
+brightness check only asked _"is the end brighter than the start"_ — and a
 mutation that dropped the curve from the pixel path still passed, because the
 CSS filter path applies brightness too, so the picture moved either way. The
 check now asserts the **absolute** value the curve's arithmetic predicts, and a
@@ -1102,31 +1111,31 @@ deliberate double-application (255-clipped) fails it.
 This runs in CI after the audit, installing the native module with
 `--no-save` so a checkout without it still runs everything else.
 
-Caveat this does *not* remove: there is still no **browser**. Transitions,
+Caveat this does _not_ remove: there is still no **browser**. Transitions,
 text layout, video decode and the export pipeline remain unverified at the pixel
 level, because they need a real media stack rather than a canvas.
 
 ### Why video would not play on a phone (Stage 11)
 
-The report: *"it prepares videos almost every change … mainly in filters … and
+The report: _"it prepares videos almost every change … mainly in filters … and
 still prepares the same video even if it just finished playing it … video doesn't
-play or the phone form can't carry it."* Three causes, all measured rather than
+play or the phone form can't carry it."_ Three causes, all measured rather than
 guessed.
 
 **1. A pixel grade costs more than the whole frame budget.** The preview has two
 kinds of grade. Brightness, contrast and saturation go through `ctx.filter`, which
 is done by the compositor and is effectively free. Temperature, tint, split-tone,
-vignette and sharpen are done *in JavaScript*: the frame is read back with
+vignette and sharpen are done _in JavaScript_: the frame is read back with
 `getImageData`, walked per pixel, and written back. Measured on 1280×720:
 
-| path | ms/frame |
-|---|---|
-| no grade | 0.1 |
-| CSS-only grade | 0.1 |
+| path                             | ms/frame |
+| -------------------------------- | -------- |
+| no grade                         | 0.1      |
+| CSS-only grade                   | 0.1      |
 | temperature (one per-pixel loop) | **10.6** |
 | temperature + vignette + sharpen | **27.5** |
 
-At 30 fps a frame has 33 ms *in total* for decode, draw, overlays and the grade.
+At 30 fps a frame has 33 ms _in total_ for decode, draw, overlays and the grade.
 A pixel grade ate most or all of it on this fast laptop, so on a phone it overran
 every frame — which is exactly what "video doesn't play, mainly in filters"
 describes. **This is why the symptom was concentrated in filters.**
@@ -1155,7 +1164,7 @@ was wrong was that it looked like a failure, and that it was not the only cost.
 **What this does not claim.** The laptop layout (only the picture area surviving)
 was **not reproduced**: there is no browser in this environment, and layout needs
 one. What the code shows is that the mobile breakpoint is
-`(max-width: 767px), (max-height: 500px)` — it is triggered by a *short window* as
+`(max-width: 767px), (max-height: 500px)` — it is triggered by a _short window_ as
 well as a narrow one, so a small laptop window gets the phone layout, which drops
 the media and inspector panels and keeps only preview, transport, timeline and the
 bottom bar. That is a plausible route to "only the aspect area is left", but it is
@@ -1163,19 +1172,19 @@ a hypothesis, not a measurement, and it is not logged as fixed.
 
 ### Reverse and mirror: what exists, and what does not (Stage 12)
 
-Asked directly: *"it doesnt have reverse, mirror or does it"*. It has both, but
+Asked directly: _"it doesnt have reverse, mirror or does it"_. It has both, but
 neither had a pixel-level test, so this stage added them — and the exercise was
 worth it, because the first version of the mirror test was worthless.
 
 **Where they are.** Select a clip, then the inspector:
 
-| feature | control | section |
-|---|---|---|
-| play backwards | "Play backwards" checkbox | Speed & direction |
-| mirror | "↔ Flip horizontal" / "↕ Flip vertical" | Motion & keyframes (main) / Transform & keyframes (overlay) |
+| feature        | control                                 | section                                                     |
+| -------------- | --------------------------------------- | ----------------------------------------------------------- |
+| play backwards | "Play backwards" checkbox               | Speed & direction                                           |
+| mirror         | "↔ Flip horizontal" / "↕ Flip vertical" | Motion & keyframes (main) / Transform & keyframes (overlay) |
 
 On a phone the same panel is behind **Tune** in the bottom bar, then the **Anim**
-tab. It is easy to miss: `reverse` sits under *Speed*, not *Motion*, and the
+tab. It is easy to miss: `reverse` sits under _Speed_, not _Motion_, and the
 flips sit at the very bottom of the keyframe section.
 
 **Both were verified against real pixels**, not just against their own code, by
@@ -1205,7 +1214,7 @@ through `Engine.draw()`:
 **The test that passed for the wrong reason.** The first overlay-mirror test used
 the harness's default solid-red overlay. Mirroring a solid colour changes
 nothing, so the test could not fail — and when the mutation run said so, the
-first suspicion was the engine. It was not: the *harness* imports the pre-built
+first suspicion was the engine. It was not: the _harness_ imports the pre-built
 `.diag/b-*.mjs` bundles, so mutating `src/` and re-running proves nothing unless
 `scripts/audit-build.mjs --no-run` regenerates them first. Both mistakes are now
 written down here; the overlay test now uses an asymmetric source and asserts the
@@ -1231,10 +1240,10 @@ MP4, the WebM and the WAV export all get it from one place.
 red for its first second and blue for its second, with a tone rising 300→900 Hz,
 then exports it twice:
 
-| | picture starts | picture ends | pitch starts | pitch ends |
-|---|---|---|---|---|
-| forward | red | blue | ~175 Hz | ~509 Hz |
-| reversed | **blue** | **red** | **~591 Hz** | **~259 Hz** |
+|          | picture starts | picture ends | pitch starts | pitch ends  |
+| -------- | -------------- | ------------ | ------------ | ----------- |
+| forward  | red            | blue         | ~175 Hz      | ~509 Hz     |
+| reversed | **blue**       | **red**      | **~591 Hz**  | **~259 Hz** |
 
 Both the picture and the sound run backwards. Dropping `reverse` from the video
 chain, or `areverse` from the audio chain, each makes the test fail.
@@ -1251,7 +1260,7 @@ and the mixer reads mirrored samples for its sound.
 
 **What is still not possible.** A reversed clip is silent **on a speed ramp or a
 speed curve**. Constant speed is fine — the reversed buffer is simply played at
-that rate — but a *changing* rate would need the samples resampled along the
+that rate — but a _changing_ rate would need the samples resampled along the
 curve, and getting that wrong drifts the sound away from the picture. Silence is
 the honest failure. The inspector label says so; it used to claim the audio was
 always muted, which is no longer true.
@@ -1286,7 +1295,7 @@ overlay branch seek that element to their own idea of the current frame. Two
 owners, two competing seeks per frame, neither completing — so the browser
 reports a never-ready element and the transport buffers.
 
-Using the *same* video as an overlay was therefore guaranteed to stutter, no
+Using the _same_ video as an overlay was therefore guaranteed to stutter, no
 matter how fast the device. The main track now owns the element and the overlay
 does not seek it. A genuinely different source is a separate decoder and is
 unaffected.
@@ -1294,7 +1303,7 @@ unaffected.
 **3. "Preparing video" when only the speed changes.** I could not reproduce this
 one, and I am not going to claim a fix I cannot demonstrate. What I did find by
 reading the paths: the transport waits on `videosAwaitingFrame()`, which returns
-every on-screen video that is seeking *or* not ready, and `requestVideoLoad` puts
+every on-screen video that is seeking _or_ not ready, and `requestVideoLoad` puts
 a 45-second watchdog on any load. Both are correct for a clip on screen. Neither
 distinguishes a decoder that is loading for a clip nobody is looking at. My first
 attempt at a fix for this was a **no-op dressed up as a change** (it passed
@@ -1317,13 +1326,13 @@ The request was explicit: fix the places that are wrong, not everything. So this
 stage is an investigation with five findings, not a restyle. The full table with
 evidence is in `docs-mayocut-ui-findings.md`; the short version:
 
-| # | Problem | Why it was wrong |
-|---|---|---|
-| 1 | Text **align** did nothing | The buttons stored `align`; `engine.ts` never read it. Every line was drawn centred. |
-| 2 | Phone bottom bar had **two buttons doing the same thing** | "Media" and "Add" both opened the Library drawer. A comment in the code admitted it. |
-| 3 | Phone Library had **two nested scroll containers** | The drawer wrapped Library in `overflow-y-auto overscroll-contain`, and Library has its own scroller. Nested scrollers swallow the touch at the end of the inner list. |
-| 4 | **Dead inspector tabs** | An audio clip was still offered Video / Speed / Anim / Adjust, none of which exist for it — each tap produced a "No X settings" toast. |
-| 5 | Rail "Adjust" **duplicated the inspector's sliders** | Ten grade sliders in two places with their own defaults, one of them behind a rail entry. |
+| #   | Problem                                                   | Why it was wrong                                                                                                                                                       |
+| --- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Text **align** did nothing                                | The buttons stored `align`; `engine.ts` never read it. Every line was drawn centred.                                                                                   |
+| 2   | Phone bottom bar had **two buttons doing the same thing** | "Media" and "Add" both opened the Library drawer. A comment in the code admitted it.                                                                                   |
+| 3   | Phone Library had **two nested scroll containers**        | The drawer wrapped Library in `overflow-y-auto overscroll-contain`, and Library has its own scroller. Nested scrollers swallow the touch at the end of the inner list. |
+| 4   | **Dead inspector tabs**                                   | An audio clip was still offered Video / Speed / Anim / Adjust, none of which exist for it — each tap produced a "No X settings" toast.                                 |
+| 5   | Rail "Adjust" **duplicated the inspector's sliders**      | Ten grade sliders in two places with their own defaults, one of them behind a rail entry.                                                                              |
 
 **The align bug was the worst kind of incomplete.** The control stored a value,
 the preview ignored it, and the button still showed itself as active — so the
@@ -1346,14 +1355,14 @@ would be the padding this stage exists to avoid.
 **A test that had been passing for the wrong reason.** `smoke-editor.mjs` looked
 for a rail entry titled "Adjust" to reach the scopes. Renaming the entry to
 "Scopes" made the check fail — and it turned out the selector had been finding
-the *old* entry only by name, so it silently verified nothing once the name was
+the _old_ entry only by name, so it silently verified nothing once the name was
 right. It now asserts the entry exists and then the scope buttons, separately.
 
 ### A note on the error messages
 
 Several messages used to tell the user to switch to Chrome/Edge or to convert
 their file with another app. That is not a fix, so they were rewritten to state
-what is *not possible on this device* and what still is — for example an
+what is _not possible on this device_ and what still is — for example an
 undecodable HEVC clip now says its audio and captions still work and the export
 can still carry the sound, instead of recommending a converter. The audit fails
 if "Chrome/Edge" or "convert it to" reappears in user-facing strings.
@@ -1363,7 +1372,7 @@ if "Chrome/Edge" or "convert it to" reappears in user-facing strings.
 By design the editor has **no dependency on AI or on the network**:
 no feature is gated behind a model, a cloud call or an account. The
 “AI Studio” (Stage 5 — automatic captions, background removal, smart edits)
-will be an *assistive* module that is off by default and can be turned off
+will be an _assistive_ module that is off by default and can be turned off
 without losing any capability. The Mayobuild platform's own database (if any
 is attached to the wider platform) is never used for editing state.
 
@@ -1421,7 +1430,7 @@ npm run dist:android       # → android/app/build/outputs/apk/debug/app-debug.a
 `dist:android` needs JDK 17 + Android SDK. `dist:win` works on any OS
 (electron-builder cross-builds NSIS).
 
-**GitHub Actions** — the `distribute` workflow (Actions tab → *distribute* →
+**GitHub Actions** — the `distribute` workflow (Actions tab → _distribute_ →
 Run workflow, enter a release tag) builds both binaries and attaches them to
 the matching GitHub Release, which the `/downloads` page links to:
 
@@ -1430,6 +1439,146 @@ the matching GitHub Release, which the `/downloads` page links to:
 
 Bump the `version` in `package.json` (and `desktop/package.json`) before a new
 release; the `/downloads` page links follow that version.
+
+### An effect catalogue that had one effect in it (Stage 16)
+
+The complaint was "the effects look similar". That is not something a name or a
+source regex can confirm, so it was measured: `scripts/effect-diversity.mjs`
+renders every effect over a high-detail frame at five points in the clip and
+compares the SHAPE of each effect's deviation from `none`, normalised for
+amplitude. Shape rather than distance, because a 2-pixel shake and a 2-pixel
+drift are both "close to doing nothing" — the real question is whether two
+effects move the picture the _same way_ with different numbers.
+
+They did. **14 pairs** were the same motion. `roll` was `spin` at a different
+rate. `tilt-down` was `drift-down`. `dolly-out` was `zoom-out`. Twelve effects
+were removed and replaced one-for-one, so the catalogue is no smaller:
+
+| Removed (same motion as)           | Replaced by            |
+| ---------------------------------- | ---------------------- |
+| tilt-down (drift-down)             | Heat haze              |
+| drift-down (tilt-down)             | Displace               |
+| dolly-out (zoom-out)               | Shockwave              |
+| roll (spin)                        | Dither                 |
+| breathe (float)                    | Ripple                 |
+| speed-push, beat-zoom (zoom-pulse) | **Hype ramp**          |
+| tilt-shift (drift-up)              | Glass shards           |
+| focus-in (blur-in)                 | Glow-up                |
+| sway / dolly-in (duplicates)       | Halftone, Mirror world |
+
+Then the same metric was run again: **14 pairs → 2**, and the 2 remaining are
+pairs of genuinely different looks that happen to share a luminance profile
+(`halftone`/`xray`, `neon-edge`/`xray`).
+
+**The three that are ours.** Everything else in the catalogue, including the
+twelve replacements, is built from a well-known idea. These three are our own,
+and each needed a mechanism the app did not have:
+
+- **Hype ramp** — a real time warp (`HYPE_RAMP_CURVE` in `types.ts`): 1x → 0.55x
+  wind-up → 3.4x hit → hard landing at 1x. It is a speed curve, not a zoom, so
+  the sound, the seeking and the export all follow the same warp. Verified:
+  at 1.0 s the source is at 0.73 s (lagging); at 2.5 s it is at 3.11 s (surging).
+- **Aura pulse** — a bloom built from the frame itself, blurred and screened back
+  over a radial wash that swells on a fixed tempo. Measured on flat grey: 64 →
+  101 → 70 → 99 across one cycle.
+- **Glow-up** — the frame _resolves_: soft, flat and desaturated into sharp and
+  saturated over 0.9 s, with a light streak crossing the transition.
+
+**Two bugs this stage made and caught.** The first per-pixel pass synthesised
+its "edge" from sine waves, so Neon edge painted the same noise field over any
+footage; it rendered, it animated, and it ignored the picture. And a 240-pixel
+dither upscaled with smoothing turned into a flat grey wash. Both now have
+tests: one asserts that two _different_ sources produce different frames, the
+other that a 1-bit effect stays 1-bit. The first threshold was `> 4` and a
+mutant landed on `4.038` — passing a broken effect by a rounding error — so it
+was raised to 15, clear of both the real effects (30-110) and the fake (4).
+
+### Cuts that do not stop to prepare (Stage 17)
+
+"Preparing video…" appeared at every cut, stalled the edit and dropped the
+sound. Two of those were bugs, and one of them was fighting the other.
+
+**The load was being paused while it loaded.** Three seconds before a cut the
+engine started the incoming clip loading — and then the per-frame cleanup, which
+pauses everything not currently on screen, paused that same clip **30 times a
+second** for the whole warm window. Roughly 90 `pause()` calls on the element
+being prepared. It fought the decoder, and on a phone it could stop the clip
+arriving at all, so the cut had to wait for it _anyway_. The warm set and the
+pause decision are now the same set: `mayPauseElement()` answers "no" for any
+clip that is being prepared, and the engine's cleanup loop asks it instead of
+testing `activeIds` alone.
+
+**A stall was allowed to silence the edit.** The hard stop paused _every_
+element — including the one whose soundtrack the user was listening to — then
+held a still frame while it waited. Now the stop is the last resort and needs
+both conditions: no picture to hold **and** nothing audible to keep
+(`allActiveVideosCold() && !anyElementAudible()`).
+
+**Pre-decoding instead of mere loading.** `requestVideoLoad` only started the
+fetch, so the browser buffered from the start of the file and the first seek at
+the cut was cold. Warm targets are now parked a frame inside the clip they are
+about to play, via `prerollVideoLoad` — cheap `fastSeek` where available, never
+applied to a playing element, never re-applied to one that already has
+`HAVE_ENOUGH_DATA`.
+
+**Three clips ahead, not one.** One clip was not enough for a montage; a cut
+two clips away still arrived cold. Capped at three, and separately capped by how
+many decoders may be held at once, because each pre-decoded source costs memory
+on a phone.
+
+**Seeking stops overreacting.** A small forward hop is nearly free — the element
+already holds that data — so `seekCost()` classifies seeks and lets `seekEl` take
+the cheap keyframe path forwards instead of the full re-decode. Backwards and
+long seeks are still exact and still expensive; that is physics, not a bug.
+
+**The badge.** It appeared on the very first pending frame, which means on every
+cut, and pulled the eye away from the edit. It now waits `PREPARING_BADGE_DELAY_MS`
+(220 ms) and is quieter and smaller — so it only shows for a wait a person would
+actually notice. A clip that cannot be decoded already has its own warning, so
+the two never stack.
+
+What this does **not** fix: a backward seek, or a seek into a region the browser
+has not buffered, still needs a decode and cannot be instant. The difference is
+that it is now fast, silent, and honest instead of a stall with the sound cut.
+
+### "It shows preparing at random" — making it answerable (Stage 18)
+
+The report from a real preview session was that the badge appears at _random_
+moments mid-clip, not rhythmically at cuts. That is a different problem from
+Stage 17, and it is unanswerable from a description alone: three completely
+different things produce exactly the same badge.
+
+| Cause    | What it means                                         | What actually fixes it              |
+| -------- | ----------------------------------------------------- | ----------------------------------- |
+| `cold`   | a source has never produced a frame at this position  | pre-decode / smaller source / codec |
+| `seek`   | a seek was issued and the browser has not honoured it | fewer seeks, cheaper seeks          |
+| `refill` | the clip HAS played; this is ordinary re-buffering    | less decode load, proxy quality     |
+
+So the badge now names the cause — `Preparing video… — re-buffering mid-clip` —
+and the Export panel carries a **Copy report** button with a bounded log of what
+happened on that device: how many stalls, how long they totalled, which causes,
+and the device tier plus preview cap. That turns "it is random" into a sentence
+that can be acted on, from the phone that is actually failing, without guessing
+from a desk.
+
+The ranking inside `stallCause()` is deliberate and tested: **seek outranks
+everything** (while a seek is in flight, `readyState` lies), and **cold outranks
+refill** (a never-loaded clip is the worse problem). An undecodable clip is never
+blamed for a stall, because it cannot cause one.
+
+Two suspects this diagnostic will confirm or kill, both present in the code
+today and neither fixed yet:
+
+- **The 600 ms seek cap may be carrying the badge.** If a drifting clip is
+  seeked and the browser never fires `seeked`, the safety timer is the only thing
+  that clears `rec.seeking`, and `blocksPlayback()` holds the whole transport for
+  that entire 600 ms. A 1% rate error between the element and the clock triggers
+  a correction every ~30 s, so roughly one second in three would be spent
+  "preparing". If the report says `seek`, this is it.
+- **The grade/filter path is per-frame work proportional to pixels.** It follows
+  the device preview cap (1920 / 1280 / 960 by tier), so a low-tier phone in the
+  APK gets a different experience for the same clip. If the report says `refill`
+  and the tier is `low`, that is the direction to look.
 
 ## Roadmap (stages)
 

@@ -32,12 +32,13 @@ import { tts } from "../tts";
 import { can, device } from "../device";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
 import { importLut, loadAllLuts } from "../luts";
-import { db, requestPersistentStorage } from "../idb";
+import { db, requestPersistentStorage, storageUsage } from "../idb";
 import { PHONE_LAYOUT_QUERY } from "../playback";
 import {
   AUTOSAVE_DEBOUNCE_MS,
   AUTOSAVE_MAX_WAIT_MS,
   describeWriteFailure,
+  fitsBudget,
   repairProject,
   shouldAutosave,
 } from "../persistence";
@@ -87,6 +88,13 @@ import {
   type TransitionKind,
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
+import { gifSpanMs } from "../export-plan";
+import {
+  showPreparingBadge,
+  STALL_CAUSE_TEXT,
+  stallReportSummary,
+  type StallCause,
+} from "../playback";
 import { findSharedSourceConflicts, makeRenderPlan } from "../timeline";
 import { Timeline } from "./Timeline";
 import { Inspector } from "./Inspector";
@@ -253,6 +261,26 @@ export function Editor({
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  /**
+   * When the current wait began, and the clock used to decide whether to show
+   * the badge. The badge used to appear the instant a frame was pending — on
+   * every cut — and pulled the eye away from the edit. A short delay means it
+   * only appears for a wait the user would actually notice.
+   */
+  const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null);
+  const [badgeClock, setBadgeClock] = useState(0);
+  /**
+   * Why the preview last stopped. The badge used to say only "Preparing video…",
+   * which is indistinguishable between "first frame not decoded", "waiting for a
+   * seek" and "re-buffering mid-clip" — three different problems. Naming the cause
+   * is what makes a report from a phone actionable instead of "it is random".
+   */
+  const [lastStallCause, setLastStallCause] = useState<StallCause | null>(null);
+  /**
+   * The receipt of stalls this session, for the user to copy when reporting a
+   * problem. Kept in the engine (bounded) and mirrored here for the panel.
+   */
+  const [stallReport, setStallReport] = useState<string>("");
   const [selection, setSelection] = useState<Selection>(null);
   const [pps, setPps] = useState(48); // pixels per second (zoom)
   const [loop, setLoop] = useState(true);
@@ -429,7 +457,28 @@ export function Editor({
     eng.previewMaxSide = device().limits.previewMaxSide;
     eng.onTime = (v) => setT(v);
     eng.onPlayingChange = (v) => setPlaying(v);
-    eng.onBufferingChange = (v) => setBuffering(v);
+    eng.onBufferingChange = (v) => {
+      setBuffering(v);
+      setWaitStartedAt(v ? performance.now() : null);
+    };
+    eng.onStall = (cause) => setLastStallCause(cause);
+    eng.onStallEnd = () => {
+      setLastStallCause(null);
+      const d = device();
+      setStallReport(
+        stallReportSummary(eng.stallLog, {
+          tier: d.tier,
+          previewCap: d.limits.previewMaxSide,
+          cores: typeof navigator !== "undefined" ? (navigator.hardwareConcurrency ?? null) : null,
+          memoryGb:
+            typeof navigator !== "undefined"
+              ? ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? null)
+              : null,
+          platform: d.platform,
+          p95FrameMs: null,
+        }),
+      );
+    };
     eng.onVersion = () => {
       setDrawVersion((v) => v + 1);
       setProject({ ...eng.project });
@@ -1361,6 +1410,18 @@ export function Editor({
     try {
       // Ask the browser to protect the local library from automatic eviction.
       void navigator.storage?.persist?.().catch(() => false);
+      // Check the budget BEFORE copying, exactly as the projects screen does.
+      // Importing here used to skip this, so a phone (whose per-origin quota is
+      // far smaller than a desktop's) copied a large clip for a minute and then
+      // failed at the last step — the "media import does not work" report. The
+      // editor is also the only path that can ADD to a library that is already
+      // near full, which makes the missing check worse than it looks.
+      const need = accepted.reduce((n, f) => n + f.size, 0);
+      const fit = fitsBudget(need, await storageUsage());
+      if (!fit.ok) {
+        toast.error(fit.reason, { description: "Delete a project or export, then import again." });
+        return;
+      }
       const items = await importFiles(accepted, (done, total) => {
         setImportProgress({ done, total });
       });
@@ -1368,14 +1429,37 @@ export function Editor({
         toast.error("No media could be read from those files");
         return;
       }
-      // pair by the item's own sourceFile — never by array index, which
-      // drifts as soon as one file is skipped and stores the wrong bytes
-      await Promise.all(items.map(({ sourceFile, ...item }) => db.putMedia(item, sourceFile)));
+      // Write one at a time and report which files failed, instead of
+      // Promise.all: a single QuotaExceededError used to reject the whole batch,
+      // so files that DID get stored never appeared in the library until reload,
+      // and the message named no file.
+      const writeFailures: string[] = [];
+      const storedIds: string[] = [];
+      for (const { sourceFile, ...item } of items) {
+        try {
+          await db.putMedia(item, sourceFile);
+          storedIds.push(item.id);
+        } catch (error) {
+          writeFailures.push(
+            `${item.name} (${describeWriteFailure(error).kind === "quota" ? "no space" : "write failed"})`,
+          );
+        }
+      }
+      if (storedIds.length === 0) {
+        toast.error("None of those files could be saved on this device", {
+          description: `${writeFailures.slice(0, 3).join(", ")}${writeFailures.length > 3 ? "…" : ""}. Free some space and try again.`,
+        });
+        return;
+      }
       const all = await db.listMedia();
       setMedia(all);
       engineRef.current?.setMedia(all);
+      // Everything below describes what is really on the device, so it must be
+      // filtered to the files whose write succeeded — announcing "Added 5 items"
+      // for 2 stored files is how a half-failed import looked like success.
+      const kept = items.filter((item) => storedIds.includes(item.id));
       // Attach each source only after its metadata/frame probe has completed.
-      for (const item of items) {
+      for (const item of kept) {
         const blob = await db.getBlob(item.id);
         if (blob) engineRef.current?.attachUrl(item.id, URL.createObjectURL(blob));
       }
@@ -1383,12 +1467,20 @@ export function Editor({
       // clip never delays the moment the user sees their footage. It is
       // best-effort: a phone with no spare CPU simply keeps the original.
       queueProxyBuilds(
-        items.filter((item) => item.kind === "video" && !item.unplayable),
+        kept.filter((item) => item.kind === "video" && !item.unplayable),
         (mediaId, proxy) => engineRef.current?.attachProxy(mediaId, URL.createObjectURL(proxy)),
       );
-      const badVideos = items.filter((item) => item.kind === "video" && item.unplayable);
-      const badImages = items.filter((item) => item.kind === "image" && item.unplayable);
-      toast.success(`Added ${items.length} media item${items.length === 1 ? "" : "s"}`);
+      const badVideos = kept.filter((item) => item.kind === "video" && item.unplayable);
+      const badImages = kept.filter((item) => item.kind === "image" && item.unplayable);
+      toast.success(`Added ${kept.length} media item${kept.length === 1 ? "" : "s"}`);
+      if (writeFailures.length) {
+        toast.error(
+          `${writeFailures.length} file${writeFailures.length > 1 ? "s" : ""} could not be saved on this device`,
+          {
+            description: `${writeFailures.slice(0, 3).join(", ")}${writeFailures.length > 3 ? "…" : ""}. Free some space and import again.`,
+          },
+        );
+      }
       if (badVideos.length) {
         const hevcCount = badVideos.filter((item) => item.codecHint === "HEVC/H.265").length;
         const knownCodecs = badVideos
@@ -1950,7 +2042,15 @@ export function Editor({
       setExporting(true);
       setExportProgress(0);
       try {
-        toast.info("GIF renders frame-by-frame — a few seconds per clip length");
+        // Say what is actually going to be written. The renderer used to stop at
+        // 20 s in silence; now it covers the timeline and, if the documented
+        // ceiling bites, the user is told before the file exists.
+        const gif = gifSpanMs(undefined, eng.duration());
+        toast.info(
+          gif.truncated
+            ? `GIF exports the first ${Math.round(gif.seconds)} s of ${Math.round(eng.duration())} s — use MP4 or WebM for the whole video`
+            : "GIF renders frame-by-frame — a few seconds per clip length",
+        );
         const blob = await eng.exportGIF(
           { fps: Math.min(exportFps, 15), maxSide: exportRes === 2 ? 720 : 480 },
           (p) => setExportProgress(p),
@@ -2180,6 +2280,18 @@ export function Editor({
 
   // Video at the playhead that this device can't decode (runtime-confirmed
   // or flagged at import) — explain it instead of a mysterious placeholder.
+  /**
+   * Tick a clock while a wait is pending, so the badge can decide whether the
+   * wait is long enough to mention. Runs only during a wait: a per-frame timer
+   * for an idle editor would be pure waste on a phone.
+   */
+  useEffect(() => {
+    if (waitStartedAt === null) return;
+    const id = window.setInterval(() => setBadgeClock(performance.now()), 90);
+    setBadgeClock(performance.now());
+    return () => window.clearInterval(id);
+  }, [waitStartedAt]);
+
   const brokenAtPlayhead = (() => {
     const eng = engineRef.current;
     if (!eng) return null;
@@ -3020,10 +3132,14 @@ export function Editor({
           onDragEnd={onOverlayDragEnd}
         />
       </div>
-      {buffering && !brokenAtPlayhead && (
+      {showPreparingBadge({
+        waitingSince: waitStartedAt,
+        now: badgeClock,
+        brokenAtPlayhead: !!brokenAtPlayhead,
+      }) && (
         <div
           role="status"
-          className="absolute bottom-2 left-2 rounded bg-black/75 text-white px-2 py-1 text-xs pointer-events-none"
+          className="absolute bottom-2 left-2 rounded bg-black/60 text-white/80 px-1.5 py-0.5 text-[10px] pointer-events-none"
         >
           Preparing video…
         </div>
@@ -3959,6 +4075,25 @@ export function Editor({
                           ? nativeExportInfo.reason
                           : "For simple video cuts and audio tracks. Saves to a location you choose; the standard exporter remains available."}
                   </p>
+                </div>
+              )}
+              {stallReport && (
+                <div className="rounded border border-border p-2 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Preview stalls this session</span>
+                    <button
+                      className="text-xs border rounded px-2 py-0.5 hover:border-cyan-400"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(stallReport).then(
+                          () => toast.success("Copied — paste it into your message"),
+                          () => toast.error("Could not copy; select the text instead"),
+                        );
+                      }}
+                    >
+                      Copy report
+                    </button>
+                  </div>
+                  <p className="text-muted-foreground break-words">{stallReport}</p>
                 </div>
               )}
               {exportFmt !== "png" && exportFmt !== "wav" && (

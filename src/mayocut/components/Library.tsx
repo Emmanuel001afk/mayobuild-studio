@@ -618,7 +618,7 @@ export function Library({
                   <Tile
                     key={e.id}
                     active={activeEffect === e.id}
-                    title={`Apply the ${e.name} movement`}
+                    title={`Apply ${e.name}`}
                     onClick={() => onPatchMain({ effect: e.id as EffectId })}
                   >
                     <EffectPreview id={e.id} />
@@ -883,16 +883,44 @@ export function FilterPreview({ css, look }: { css: string; look?: Look }) {
   );
 }
 
+/**
+ * Which preview style a pixel-level effect gets.
+ *
+ * These effects rewrite the picture rather than move it, so the shared
+ * shake/pulse/hue thumbnails said nothing about them — eight different effects
+ * would have shown the identical animation in the grid, which is the very
+ * complaint this wave exists to answer. Each gets the CSS closest to what it
+ * actually does.
+ */
+const PIXEL_PREVIEW: Partial<Record<EffectId, string>> = {
+  "neon-edge": "mc-neon 1.6s ease-in-out infinite",
+  "heat-haze": "mc-haze 1.1s ease-in-out infinite",
+  shockwave: "mc-wave 1.4s ease-out infinite",
+  ripple: "mc-wave 1s ease-in-out infinite",
+  glass: "mc-glass 1.2s steps(4) infinite",
+  dither: "mc-dither 0.8s steps(2) infinite",
+  halftone: "mc-halftone 1.3s linear infinite",
+  xray: "mc-xray 1.5s ease-in-out infinite",
+  strobe: "mc-strobe 0.56s steps(1) infinite",
+  displace: "mc-displace 0.7s steps(3) infinite",
+  "mirror-world": "mc-mirror 1.6s ease-in-out infinite",
+  "color-freeze": "mc-freeze 1.5s ease-in-out infinite",
+  "hype-ramp": "mc-ramp 1.1s ease-in-out infinite",
+  "aura-pulse": "mc-aura 1.15s ease-in-out infinite",
+  "glow-up": "mc-glowup 1.4s ease-out infinite",
+};
+
 /** A movement preview: the same arrow shape under the effect's own transform. */
 export function EffectPreview({ id }: { id: EffectId }) {
   const anim =
     id === "none"
       ? ""
-      : EFFECT_FAMILY[id] === "impact"
-        ? "mc-shake 0.4s infinite"
-        : EFFECT_FAMILY[id] === "retro"
-          ? "mc-hue 1.2s linear infinite"
-          : "mc-pulse 1.2s ease-in-out infinite";
+      : (PIXEL_PREVIEW[id] ??
+        (EFFECT_FAMILY[id] === "impact"
+          ? "mc-shake 0.4s infinite"
+          : EFFECT_FAMILY[id] === "retro"
+            ? "mc-hue 1.2s linear infinite"
+            : "mc-pulse 1.2s ease-in-out infinite"));
   return (
     <div className="h-12 flex items-center justify-center bg-slate-900 overflow-hidden">
       <div

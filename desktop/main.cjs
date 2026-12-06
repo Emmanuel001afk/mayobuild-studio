@@ -12,6 +12,7 @@ const fs = require("fs");
 const http = require("http");
 const nativeExport = require("./native-export.cjs");
 const { mediaToolPaths } = require("./media-tool-paths.cjs");
+const { PREFERRED_PORT, PORT_WALK, listenStable } = require("./shell-port.cjs");
 const mediaTools = mediaToolPaths({
   platform: process.platform,
   isPackaged: app.isPackaged,
@@ -101,11 +102,16 @@ function startServer() {
         }
       }
     });
-    server.on("error", reject);
-    // port 0 = OS-assigned free port (no collisions, no hard-coded ports)
-    server.listen(0, "127.0.0.1", () => {
-      resolve({ server, port: server.address().port });
-    });
+    // Stable port first (see shell-port.cjs), then walk upward if it is taken.
+    listenStable(server).then((r) => {
+      if (!r.stable) {
+        console.warn(
+          `Port ${PREFERRED_PORT}+${PORT_WALK - 1} all busy; serving on ${r.port}. ` +
+            "Existing projects live under the usual origin and will not be listed here.",
+        );
+      }
+      resolve({ server, port: r.port });
+    }, reject);
   });
 }
 

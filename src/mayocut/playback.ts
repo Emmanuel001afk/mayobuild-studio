@@ -152,3 +152,300 @@ export function overlaySharesMainVideo(input: {
   if (!id) return false;
   return input.mainMediaIds.includes(id);
 }
+
+/**
+ * Where should Play start from, given the playhead?
+ *
+ * Play used to rewind only at the very end of the timeline
+ * (`t >= duration - 0.02`), so pressing Play while parked anywhere in the first
+ * fraction of a second simply started there — over a frame the user never
+ * asked for. Pressing Home then Play appeared to "not start from the
+ * beginning", and the transport could look stuck because the elapsed time was
+ * already tiny. Anything at (or effectively at) zero restarts at exactly zero.
+ *
+ * The 0.02 is the same slop the end-of-timeline check uses, so play-start and
+ * play-end agree on what "the boundary" means. A genuinely negative or
+ * non-finite `t` is clamped to 0 rather than played from a bad value.
+ */
+export const PLAY_START_EPSILON = 0.02;
+
+export function playbackStartTime(t: number, duration: number): number {
+  if (!Number.isFinite(t) || t <= PLAY_START_EPSILON) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (t >= duration - PLAY_START_EPSILON) return 0;
+  return t;
+}
+
+/**
+ * How long Play may spend waiting for the opening frame before the clock starts.
+ *
+ * This wait is what stopped the first third of a second playing over a black
+ * frame, so it has to stay for a COLD clip — one that has never produced a
+ * frame. But it used to run unconditionally for up to 700 ms, and pressing Play
+ * on a clip that was already showing a picture therefore looked like Play did
+ * nothing. A warm clip does not need the budget: it has frame data on screen
+ * already, and if a seek is in flight the loop holds the clock for the few
+ * frames that seek actually takes.
+ */
+export const COLD_START_BUDGET_MS = 700;
+
+export function playStartBudgetMs(hasOnlyWarmSources: boolean): number {
+  return hasOnlyWarmSources ? 0 : COLD_START_BUDGET_MS;
+}
+
+/**
+ * How far ahead a cut is warmed.
+ *
+ * One clip and 3 s was not enough to make a cut seamless on a phone: the clip
+ * was asked to load, but nothing told it which frame to have ready, so the
+ * browser buffered from wherever it liked and then had to seek when the
+ * playhead arrived. Pre-decoding three clips ahead (capped, because each
+ * pre-decoded source costs memory) means the frame behind the cut is usually
+ * already there.
+ */
+export const WARM_AHEAD_SECONDS = 3;
+export const WARM_AHEAD_CLIPS = 3;
+/** Frames needed before we call a source "prepared": HAVE_ENOUGH_DATA. */
+export const HAVE_ENOUGH_DATA = 4;
+
+/**
+ * The media that should be loading right now.
+ *
+ * This is what the warm-ahead list is built from, and it is deliberately wider
+ * than "what is on screen": an element being warmed is not in the active set,
+ * and the loop used to pause everything outside the active set — 30 times a
+ * second for the whole warm window. Asking the decoders to prepare a file while
+ * pausing it is why cuts stalled in "Preparing video…" with no sound.
+ */
+export function warmTargets(a: {
+  /** clips on screen at the playhead */
+  activeMediaIds: string[];
+  /** main-track spans, in playback order */
+  spans: { mediaId: string; start: number }[];
+  now: number;
+  /** how many pre-decoded sources we are willing to hold */
+  limit?: number;
+}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const id of a.activeMediaIds) add(id);
+  const ahead = a.spans
+    .filter((s) => s.start > a.now && s.start - a.now <= WARM_AHEAD_SECONDS)
+    .sort((x, y) => x.start - y.start)
+    .slice(0, WARM_AHEAD_CLIPS);
+  for (const s of ahead) add(s.mediaId);
+  const limit = a.limit ?? 4;
+  return out.slice(0, Math.max(1, limit));
+}
+
+/**
+ * May the loop pause this element?
+ *
+ * `activeIds` alone is not enough, and that was the bug: a clip outside the
+ * active set but inside the warm window is exactly the element that must NOT be
+ * paused. Pausing a paused element is free; pausing a loading one is not, and
+ * the old code did it on every frame.
+ */
+export function mayPauseElement(input: {
+  mediaId: string;
+  activeMediaIds: Iterable<string>;
+  warmMediaIds: Iterable<string>;
+  paused: boolean;
+}): boolean {
+  if (input.paused) return false;
+  const active =
+    input.activeMediaIds instanceof Set ? input.activeMediaIds : new Set(input.activeMediaIds);
+  const warm = input.warmMediaIds instanceof Set ? input.warmMediaIds : new Set(input.warmMediaIds);
+  if (active.has(input.mediaId)) return false;
+  if (warm.has(input.mediaId)) return false;
+  return true;
+}
+
+/**
+ * What the transport should do while the picture is not ready yet.
+ *
+ * The report was "the preparing thing causes issues when playing an edit and it
+ * goes silent". It went silent because the hard stop paused every element,
+ * including the one whose audio the user was listening to, and waited for a
+ * frame with nothing playing.
+ *
+ * An NLE never does that. It holds the last good frame, keeps the audio that is
+ * already running, and lets the next picture arrive underneath. The only time a
+ * real stop is justified is when there is no picture at all AND nothing is
+ * audible — otherwise we are stopping something that is working.
+ */
+export interface WaitDecision {
+  /** stop the clock (default) or keep it running and hold the last frame */
+  hold: boolean;
+  /** pause the media elements (destructive: the audio stops with them) */
+  hardStop: boolean;
+  /** what to tell the user */
+  message: "none" | "preparing";
+}
+
+export function waitDecision(input: {
+  /** at least one pending element is the one we are about to display */
+  needsFrame: boolean;
+  /** something on screen already has a frame */
+  anyVisibleFrame: boolean;
+}): WaitDecision {
+  // Nothing on screen can show anything: hold, but do not tear the audio down
+  // as well unless there is genuinely nothing to listen to. That distinction is
+  // made by the caller, which knows whether any element is audible.
+  return {
+    hold: true,
+    hardStop: !input.needsFrame && !input.anyVisibleFrame,
+    message: "preparing",
+  };
+}
+
+/**
+ * When is the "Preparing video…" badge worth showing?
+ *
+ * It appeared the instant a frame was pending, on every cut, and drew the eye
+ * away from the edit. A badge that is usually right is worse than no badge:
+ * show it only once the wait is long enough to be a real wait, and stop showing
+ * it the moment the picture returns.
+ */
+export const PREPARING_BADGE_DELAY_MS = 220;
+
+export function showPreparingBadge(input: {
+  waitingSince: number | null;
+  now: number;
+  brokenAtPlayhead: boolean;
+}): boolean {
+  if (input.brokenAtPlayhead) return false;
+  if (input.waitingSince === null) return false;
+  const waited = input.now - input.waitingSince;
+  return waited >= PREPARING_BADGE_DELAY_MS;
+}
+
+/**
+ * Is a seek cheap, or does it cost a fresh decode?
+ *
+ * A media element decodes forward from the nearest keyframe it already holds.
+ * Seeking a little way forward is nearly free. Seeking BACKWARDS, or a long way
+ * forward, makes the element drop what it has and start again — which is the
+ * expensive case, and it is why a cut played in slow motion on a phone.
+ *
+ * `forward` is what lets the caller choose `fastSeek` (nearest keyframe, no
+ * re-decode) instead of a precise seek. Being a frame or two off for one frame
+ * during a cut is invisible; a stall is not.
+ */
+export interface SeekCost {
+  /** true when the element can walk forward from where it is */
+  forward: boolean;
+  /** long seeks throw away the decode buffer even when they go forward */
+  expensive: boolean;
+}
+
+export function seekCost(
+  from: number,
+  to: number,
+  tolerance = 0.3,
+): SeekCost & { needed: boolean } {
+  if (!Number.isFinite(from) || !Number.isFinite(to))
+    return { forward: false, expensive: true, needed: false };
+  const delta = to - from;
+  const needed = Math.abs(delta) > tolerance;
+  return {
+    forward: delta > 0,
+    expensive: delta < 0 || delta > 1.5,
+    needed,
+  };
+}
+
+/**
+ * Why the preview stopped to prepare, in words.
+ *
+ * The report that made this necessary: the badge flickered at what looked like
+ * random moments, and there was no way to tell from the outside whether the
+ * device was slow, the file was too big, or the app was doing it to itself.
+ *
+ * The three causes look identical on screen and are completely different
+ * problems. Naming them turns "it's random" into something fixable.
+ */
+export type StallCause =
+  /** a source has never produced a frame here — first play, or a codec problem */
+  | "cold"
+  /** we asked for a seek and are waiting for the browser to honour it */
+  | "seek"
+  /** the clip HAS played; this is ordinary re-buffering under load */
+  | "refill"
+  /** something else */
+  | "unknown";
+
+export function stallCause(states: VideoPlaybackState[]): StallCause {
+  const live = states.filter((s) => !s.videoBroken);
+  if (!live.length) return "unknown";
+  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
+  return "unknown";
+}
+
+export const STALL_CAUSE_TEXT: Record<StallCause, string> = {
+  cold: "first frame not decoded yet",
+  seek: "waiting for a seek to land",
+  refill: "re-buffering mid-clip",
+  unknown: "waiting",
+};
+
+/** Human-readable device description, for a bug report the user can send. */
+export interface DeviceSummary {
+  tier: string;
+  previewCap: number;
+  cores: number | null;
+  memoryGb: number | null;
+  platform: string;
+  p95FrameMs: number | null;
+}
+
+export interface StallEntry {
+  /** ms since the engine was created */
+  at: number;
+  cause: StallCause;
+  /** nearest main clip being played, for a human to recognise */
+  clip: string;
+  /** how long the wait lasted, ms (filled in when it ends) */
+  waited?: number;
+}
+
+/**
+ * A tiny receipt of what happened, so "random" can be diagnosed from the user's
+ * own device instead of guessed at from a desk.
+ *
+ * Bounded on purpose: a long edit must not grow this without limit, and the
+ * newest entries are the ones worth keeping.
+ */
+export const STALL_LOG_LIMIT = 40;
+
+export function pushStall(log: StallEntry[], entry: StallEntry): StallEntry[] {
+  const next =
+    log.length >= STALL_LOG_LIMIT ? log.slice(log.length - STALL_LOG_LIMIT + 1) : log.slice();
+  next.push(entry);
+  return next;
+}
+
+/** The line a user can copy into a message. Short, and specific. */
+export function stallReportSummary(log: StallEntry[], device: DeviceSummary): string {
+  if (!log.length) return "No stalls recorded.";
+  const byCause = new Map<StallCause, number>();
+  let total = 0;
+  for (const e of log) {
+    byCause.set(e.cause, (byCause.get(e.cause) ?? 0) + 1);
+    total += e.waited ?? 0;
+  }
+  const parts = [...byCause.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([c, n]) => `${n}× ${STALL_CAUSE_TEXT[c]}`)
+    .join(", ");
+  const mem = device.memoryGb ? `, ${device.memoryGb} GB RAM` : "";
+  const cores = device.cores ? `, ${device.cores} cores` : "";
+  return `${log.length} stall(s), ${(total / 1000).toFixed(1)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
+}

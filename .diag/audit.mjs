@@ -709,12 +709,56 @@ await t("soft wipe: feathered edge is strictly wider than a hard cut", () => {
 });
 
 console.log("types.ts — effect and text-anim breadth");
-await t("effect catalogue has 12+ new entries with families", () => {
+await t("effect catalogue keeps breadth and every entry has a family", () => {
   const ids = T.EFFECTS.map((e) => e.id);
   assert.ok(ids.length >= 28, `only ${ids.length} effects`);
   for (const e of T.EFFECTS) assert.ok(T.EFFECT_FAMILY[e.id], `${e.id} has no family`);
-  for (const id of ["orbit", "earthquake", "whip-left", "dolly-in", "jitter", "roll"])
+  // Note: "dolly-in" and "roll" used to be asserted here. They are GONE on
+  // purpose — measured as the same motion as "zoom-out" and "spin"
+  // (scripts/effect-diversity.mjs). Asserting their presence would have locked
+  // the duplicates in.
+  for (const id of ["orbit", "earthquake", "whip-left", "jitter"])
     assert.ok(ids.includes(id), `missing ${id}`);
+});
+await t("the measured duplicates are gone from every catalogue", () => {
+  // These 12 moved the picture in the same way as another entry: "roll" was
+  // "spin" at a different rate, "tilt-down" was "drift-down", and so on. They
+  // were replaced one-for-one, not simply deleted.
+  const REMOVED = [
+    "tilt-down",
+    "drift-down",
+    "dolly-out",
+    "roll",
+    "breathe",
+    "speed-push",
+    "tilt-shift",
+    "focus-in",
+    "beat-zoom",
+    "dolly-in",
+    "drift-up",
+  ];
+  const ids = T.EFFECTS.map((e) => e.id);
+  const listed = new Set(ids);
+  for (const id of REMOVED) {
+    assert.ok(!listed.has(id), `${id} is back in the catalogue`);
+    assert.equal(T.EFFECT_FAMILY[id], undefined, `${id} still has a family`);
+  }
+});
+await t("every replacement exists, is named, and is in a family", () => {
+  const REPLACEMENTS = [
+    "color-freeze", "neon-edge", "heat-haze", "shockwave", "ripple", "glass",
+    "dither", "halftone", "xray", "strobe", "displace", "mirror-world",
+  ];
+  const OURS = ["hype-ramp", "aura-pulse", "glow-up"];
+  const ids = T.EFFECTS.map((e) => e.id);
+  for (const id of [...REPLACEMENTS, ...OURS]) {
+    assert.ok(ids.includes(id), `missing ${id}`);
+    const entry = T.EFFECTS.find((e) => e.id === id);
+    assert.ok(entry.name && entry.name.length > 2, `${id} has no usable name`);
+    assert.ok(T.EFFECT_FAMILY[id], `${id} has no family`);
+  }
+  // The replacements really are replacements: the catalogue did not shrink.
+  assert.ok(ids.length - 1 >= 36, `catalogue shrank to ${ids.length - 1} real effects`);
 });
 await t("effect families are all populated", () => {
   const fams = new Set(T.EFFECTS.map((e) => T.EFFECT_FAMILY[e.id]));
@@ -1802,6 +1846,38 @@ await t('fmtDuration reads like a person wrote it', () => {
   assert.equal(P.fmtDuration(65), '1 min 5 s');
   assert.equal(P.fmtDuration(0), '0 s');
 });
+await t('an export covers the WHOLE timeline, with no hidden ceiling', () => {
+  // The audio export used to stop at 30 minutes with no warning, and the GIF
+  // export at 20 seconds — the "some part of it just cut off" report.
+  assert.deepEqual(P.exportSpan({}, 30), { from: 0, to: 30 }, 'short project');
+  assert.deepEqual(P.exportSpan({}, 60 * 60), { from: 0, to: 3600 }, 'an hour, not 30 min');
+  assert.deepEqual(P.exportSpan({}, 60 * 60 * 5), { from: 0, to: 18000 }, 'five hours');
+  assert.deepEqual(P.exportSpan({}, 0.5), { from: 0, to: 0.5 });
+});
+await t('an explicit range is still honoured, and never runs past the timeline', () => {
+  assert.deepEqual(P.exportSpan({ from: 10, to: 20 }, 60), { from: 10, to: 20 });
+  assert.deepEqual(P.exportSpan({ to: 20 }, 60), { from: 0, to: 20 }, 'range from the start');
+  assert.deepEqual(P.exportSpan({ from: 10, to: 999 }, 60), { from: 10, to: 60 }, 'clipped to the end');
+  assert.deepEqual(P.exportSpan({ from: -5 }, 60), { from: 0, to: 60 }, 'negative start clamps');
+});
+await t('a degenerate export range says nothing to export instead of writing an empty file', () => {
+  assert.equal(P.exportSpan({}, 0), null, 'empty timeline');
+  assert.equal(P.exportSpan({}, 0.05), null, 'shorter than the minimum');
+  assert.equal(P.exportSpan({ from: 10, to: 10 }, 60), null, 'zero-length range');
+  assert.equal(P.exportSpan({ from: 20, to: 10 }, 60), null, 'inverted range');
+  assert.equal(P.exportSpan({}, Number.NaN), null, 'corrupt duration');
+  assert.deepEqual(P.exportSpan({ to: Number.NaN }, 60), { from: 0, to: 60 }, 'corrupt end = whole');
+});
+await t('a GIF covers the timeline too, and admits it when the ceiling bites', () => {
+  assert.equal(P.gifSpanMs(undefined, 10).seconds, 10, 'short timeline: all of it');
+  assert.equal(P.gifSpanMs(undefined, 10).truncated, false);
+  assert.equal(P.gifSpanMs(undefined, 60).seconds, 60, 'a minute, not the old 20 s default');
+  assert.equal(P.gifSpanMs(undefined, 60).truncated, false);
+  const long = P.gifSpanMs(undefined, 60 * 10);
+  assert.equal(long.seconds, P.GIF_MAX_SECONDS, 'the documented ceiling');
+  assert.equal(long.truncated, true, 'and the user is told, rather than silently cut');
+  assert.equal(P.gifSpanMs(45, 60 * 10).seconds, 45, 'an explicit request wins over the ceiling');
+});
 
 console.log('proxy.ts');
 await t('small footage does not get a proxy', () => {
@@ -2673,6 +2749,236 @@ await t('the overlay case that caused the report: main ready + overlay refilling
   assert.equal(PB.blocksPlayback(overlay), false);
   assert.equal(PB.shouldHardStop([main, overlay]), false);
 });
+await t('Play starts at exactly zero when the playhead is at the start', () => {
+  // The report: pressing Play at the beginning "does not start from the
+  // beginning" and the playhead has to be pushed forward by hand. The old rule
+  // only rewound at the very END of the timeline, so anything parked in the
+  // first fraction of a second played from wherever it was.
+  assert.equal(PB.playbackStartTime(0, 30), 0);
+  assert.equal(PB.playbackStartTime(0.004, 30), 0, 'a hair past zero still starts at zero');
+  assert.equal(PB.playbackStartTime(0.019, 30), 0);
+  assert.equal(PB.playbackStartTime(PB.PLAY_START_EPSILON, 30), 0);
+  // A negative or corrupt playhead must never be played from.
+  assert.equal(PB.playbackStartTime(-0.5, 30), 0, 'negative clamp');
+  assert.equal(PB.playbackStartTime(Number.NaN, 30), 0, 'NaN clamp');
+  assert.equal(PB.playbackStartTime(Number.POSITIVE_INFINITY, 30), 0, 'infinite clamp');
+});
+await t('Play from the end rewinds, and Play mid-clip resumes where it was', () => {
+  assert.equal(PB.playbackStartTime(30, 30), 0, 'at the end -> rewind');
+  assert.equal(PB.playbackStartTime(29.99, 30), 0, 'within the end slop -> rewind');
+  assert.equal(PB.playbackStartTime(12.5, 30), 12.5, 'mid-clip play must NOT jump to zero');
+  assert.equal(PB.playbackStartTime(0.5, 30), 0.5, 'past the start slop, keep the position');
+});
+await t('a degenerate timeline does not make Play start somewhere odd', () => {
+  assert.equal(PB.playbackStartTime(0, 0), 0, 'empty timeline');
+  assert.equal(PB.playbackStartTime(3, 0), 0);
+  assert.equal(PB.playbackStartTime(3, Number.NaN), 0);
+});
+await t('the ENGINE actually uses the warm guard, not just the policy', () => {
+  // A green policy test proves nothing if the loop still pauses everything. This
+  // checks the shipped call sites, because that is where the bug lived.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const syncStart = src.indexOf('private syncElements(hard: boolean)');
+  const syncEnd = src.indexOf('private activeAudioEls(', syncStart);
+  const sync = src.slice(syncStart, syncEnd);
+  assert.ok(syncStart > 0, 'syncElements moved — update this test');
+  // The warm set must be built in syncElements and passed to the pause guard.
+  assert.match(sync, /this\.warmSet = new Set\(\s*warmTargets\(/, 'warm set is not built from warmTargets');
+  // Calling the guard is not enough — its answer must be what decides. A mutant
+  // that kept the call but replaced the result with `true` survived the first
+  // version of this assertion, which is exactly the "wired but ignored" failure.
+  assert.match(
+    sync,
+    /const mayPause = mayPauseElement\(\{/,
+    'the guard result is not assigned to the decision',
+  );
+  const pauseBlock = sync.slice(sync.indexOf('const mayPause = mayPauseElement('));
+  assert.match(
+    pauseBlock,
+    /if \(mayPause && e && !e\.paused\) e\.pause\?\.\(\);/,
+    'the pause is not gated on the guard\'s answer',
+  )
+  assert.ok(
+    !/const mayPause = (true|false);/.test(sync),
+    'the guard was replaced with a constant',
+  );
+  // The shadow <audio> element that carries a broken video's sound is paused by
+  // the same loop, and needs the same guard. It has its own answer because it is
+  // a different element with its own paused state.
+  assert.match(sync, /const fallbackMayPause = mayPauseElement\(\{/, 'fallback audio has no guard');
+  assert.match(
+    sync,
+    /if \(fallbackMayPause && rec\.audioFallback && !rec\.audioFallback\.paused\)/,
+    'fallback audio is paused without asking the guard',
+  );
+  // And the cleanup loop must no longer pause by `activeIds` alone.
+  assert.ok(
+    !/if \(activeIds\.has\(id\)\) continue;\s*\n\s*const e = rec\.el as Partial<AudioEl>;\s*\n\s*if \(e && !e\.paused\) e\.pause\?\.\(\);/.test(sync),
+    'the old unguarded pause-everything loop is back',
+  );
+  // Pre-decoding: a warm target must be asked for a frame, not merely loaded.
+  assert.match(sync, /prerollVideoLoad\(/, 'warm targets are loaded but never given a frame to hold');
+  const preroll = src.indexOf('private prerollVideoLoad(');
+  assert.ok(preroll > 0, 'prerollVideoLoad is missing');
+  const prerollBody = src.slice(preroll, src.indexOf('private awaitFrameFor', preroll));
+  assert.match(prerollBody, /if \(!video\.paused\) return;/, 'preroll must never move a playing element');
+  assert.match(prerollBody, /readyState >= HAVE_ENOUGH_DATA/, 'preroll must not disturb an element that is already prepared');
+});
+await t('a stall cannot silence the edit — the hard stop checks for audio first', () => {
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const tick = src.indexOf('if (!this.exporting && this.videosAwaitingFrame().length)');
+  assert.ok(tick > 0, 'the wait branch moved — update this test');
+  const branch = src.slice(tick, tick + 1400);
+  assert.match(
+    branch,
+    /allActiveVideosCold\(\) && !this\.anyElementAudible\(\)/,
+    'the hard stop runs without checking whether anything is still audible',
+  );
+});
+await t('a stall names its cause, because the three look identical on screen', () => {
+  // "It shows preparing at random" is unanswerable without this. A cold decoder,
+  // a seek that has not landed and plain re-buffering are completely different
+  // problems with completely different fixes, and the badge said only
+  // "Preparing video…" for all three.
+  const cold = { readyState: 0, seeking: false, warm: false, videoBroken: false };
+  const refill = { readyState: 1, seeking: false, warm: true, videoBroken: false };
+  const seeking = { readyState: 3, seeking: true, warm: true, videoBroken: false };
+  const fine = { readyState: 4, seeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([cold]), 'cold');
+  assert.equal(PB.stallCause([refill]), 'refill');
+  assert.equal(PB.stallCause([seeking]), 'seek');
+  // A seek outranks everything: while one is in flight, readyState is a lie.
+  assert.equal(PB.stallCause([cold, seeking]), 'seek');
+  // Cold outranks refill, because a never-loaded clip is the worse problem.
+  assert.equal(PB.stallCause([refill, cold]), 'cold');
+  // An undecodable clip never causes a stall, so it must not be blamed for one.
+  assert.equal(PB.stallCause([{ ...cold, videoBroken: true }]), 'unknown');
+  assert.equal(PB.stallCause([]), 'unknown');
+  assert.equal(PB.stallCause([fine]), 'unknown');
+  for (const c of ['cold', 'seek', 'refill', 'unknown']) {
+    assert.ok(PB.STALL_CAUSE_TEXT[c] && PB.STALL_CAUSE_TEXT[c].length > 5, `no text for ${c}`);
+  }
+});
+await t('the stall log is bounded, and the report is short and specific', () => {
+  let log = [];
+  for (let i = 0; i < PB.STALL_LOG_LIMIT + 25; i++) log = PB.pushStall(log, { at: i, cause: 'seek', clip: 'c', waited: 100 });
+  assert.equal(log.length, PB.STALL_LOG_LIMIT, 'bounded — a long edit must not grow it');
+  assert.equal(log[log.length - 1].at, PB.STALL_LOG_LIMIT + 24, 'keeps the NEWEST entries');
+  const dev = { tier: 'medium', previewCap: 1280, cores: 8, memoryGb: 4, platform: 'android', p95FrameMs: null };
+  const summary = PB.stallReportSummary([{ at: 1, cause: 'seek', clip: 'c', waited: 1500 }, { at: 2, cause: 'seek', clip: 'c', waited: 500 }], dev);
+  assert.match(summary, /2 stall/, 'counts them');
+  assert.match(summary, /2\.0 s waiting/, 'totals the waiting time');
+  assert.match(summary, /waiting for a seek to land/, 'names the cause in plain words');
+  assert.match(summary, /medium tier/, 'states the device tier');
+  assert.match(summary, /1280px/, 'and the preview cap, which is what makes a phone slow');
+  assert.match(summary, /android/);
+  // A user with no stalls is told so, not given an empty line.
+  assert.equal(PB.stallReportSummary([], dev), 'No stalls recorded.');
+});
+await t('a clip being warmed for the next cut is NEVER paused', () => {
+  // The bug behind "it is always preparing the next video": the warm-up asked
+  // the browser to load the incoming clip, and then the per-frame cleanup
+  // paused it 30 times a second for the whole warm window (~90 pause() calls on
+  // a 3 s window). That fights the loader, and on a phone can stop the clip
+  // arriving at all.
+  const warm = new Set(['next-video']);
+  const active = new Set(['current-video']);
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'next-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    false,
+    'the clip being prepared must be left running',
+  );
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'idle-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    true,
+    'an unrelated idle clip is still paused, as it should be',
+  );
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'current-video', activeMediaIds: active, warmMediaIds: warm, paused: false }),
+    false,
+    'the clip on screen is never paused by the cleanup',
+  );
+  // Pausing something already paused is a no-op and must not be reported as a pause.
+  assert.equal(
+    PB.mayPauseElement({ mediaId: 'idle-video', activeMediaIds: active, warmMediaIds: warm, paused: true }),
+    false,
+  );
+});
+await t('warm targets reach PAST the next clip, and are capped', () => {
+  // One clip ahead was not enough: a cut two clips away still arrived cold.
+  const spans = [
+    { mediaId: 'a', start: 0 },
+    { mediaId: 'b', start: 2 },
+    { mediaId: 'c', start: 3 },
+    { mediaId: 'd', start: 9 },
+    { mediaId: 'e', start: 30 },
+  ];
+  const got = PB.warmTargets({ activeMediaIds: ['a'], spans, now: 1.2 });
+  assert.deepEqual(got, ['a', 'b', 'c'], 'everything within the window, in order');
+  // A clip far away is not worth pre-decoding, and neither is one already past.
+  assert.ok(!got.includes('d'), 'a clip 8 s away is too early to warm');
+  assert.ok(!got.includes('e'));
+  // Two separate caps, and they must be tested separately — the first draft of
+  // this assertion asked for limit 4 when the clips-ahead cap was already 3, so
+  // it could never have failed.
+  const montage = Array.from({ length: 10 }, (_, i) => ({ mediaId: `m${i}`, start: i * 0.2 }));
+  const byClips = PB.warmTargets({ activeMediaIds: [], spans: montage, now: 0 });
+  assert.equal(byClips.length, PB.WARM_AHEAD_CLIPS, 'capped by how many clips ahead');
+  const byMemory = PB.warmTargets({ activeMediaIds: [], spans: montage, now: 0, limit: 2 });
+  assert.equal(byMemory.length, 2, 'and capped by how many may be held at once');
+  // The active clip still counts against the memory cap, because it also holds a
+  // decoder — so a limit of 2 with one active means exactly one warm target.
+  const withActive = PB.warmTargets({ activeMediaIds: ['m0'], spans: montage, now: 0, limit: 2 });
+  assert.deepEqual(withActive, ['m0', 'm1'], 'the clip on screen comes first and counts');
+});
+await t('a seek knows whether it is cheap', () => {
+  // Watermark: seeking is the expensive part of a cut, and does not cost the same
+  // in every direction. Forward + near = cheap; backward or far = a fresh decode.
+  assert.deepEqual(PB.seekCost(1, 1.1), { forward: true, expensive: false, needed: false }, 'tiny correction: not even needed');
+  assert.equal(PB.seekCost(1, 1.5).needed, true, 'half a second of drift is corrected');
+  assert.equal(PB.seekCost(1, 1.5).expensive, false, 'a short forward hop is cheap');
+  assert.equal(PB.seekCost(4, 1).expensive, true, 'backwards always costs a re-decode');
+  assert.equal(PB.seekCost(4, 1).forward, false);
+  assert.equal(PB.seekCost(0, 6).expensive, true, 'a long forward jump also throws the buffer away');
+  assert.equal(PB.seekCost(Number.NaN, 1).needed, false, 'a corrupt position does not cause a seek');
+});
+await t('"Preparing video…" appears only when the wait is worth mentioning', () => {
+  // The badge used to appear on the first pending frame — i.e. on every cut — and
+  // pulled attention away from the edit. It now needs a wait a person notices.
+  assert.equal(PB.showPreparingBadge({ waitingSince: null, now: 1000, brokenAtPlayhead: false }), false, 'not waiting');
+  assert.equal(PB.showPreparingBadge({ waitingSince: 1000, now: 1001, brokenAtPlayhead: false }), false, '1 ms in');
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS - 1, brokenAtPlayhead: false }),
+    false,
+    'just under the delay',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS, brokenAtPlayhead: false }),
+    true,
+    'long enough to be a real wait',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: 1000, now: 9000, brokenAtPlayhead: true }),
+    false,
+    'a broken clip already has its own warning; do not stack two',
+  );
+});
+await t('a stall may not tear down audio that is still running', () => {
+  // "and it goes silent": the hard stop paused every element, including the one
+  // whose sound the user was listening to, then waited holding a still frame.
+  const holdSome = PB.waitDecision({ needsFrame: true, anyVisibleFrame: false });
+  assert.equal(holdSome.hold, true, 'the clock still waits for the picture');
+  assert.equal(holdSome.hardStop, false, 'but it does not deserve a hard stop');
+  const nothing = PB.waitDecision({ needsFrame: false, anyVisibleFrame: false });
+  assert.equal(nothing.hardStop, true, 'with no picture AND no frame, a stop is fair');
+});
+await t('the opening-frame wait is only paid by a COLD clip', () => {
+  // Paying 700 ms unconditionally is why Play on a live picture looked dead;
+  // skipping it for a cold clip is what brought back the black opening.
+  assert.equal(PB.playStartBudgetMs(true), 0, 'warm: do not block the clock');
+  assert.equal(PB.playStartBudgetMs(false), PB.COLD_START_BUDGET_MS);
+  assert.ok(PB.COLD_START_BUDGET_MS > 0, 'cold still gets a real budget');
+});
 
 console.log('persistence.ts — saving that can be trusted');
 await t('autosave waits for the debounce, then writes', () => {
@@ -2722,6 +3028,35 @@ await t('an import larger than the free space is refused BEFORE copying', () => 
   assert.equal(PS.fitsBudget(46, tight).ok, false, 'just over the usable margin');
   // no estimate available = do not block the user
   assert.equal(PS.fitsBudget(1e9, null).ok, true);
+});
+await t('the editor relies on the same budget rule as the projects screen', () => {
+  // The editor's import path skipped the pre-flight check entirely, so a phone
+  // (much smaller per-origin quota than a desktop) copied a big clip for a
+  // minute and then failed at the last step — "media import does not work".
+  // Both call sites now share this one function; this asserts the SOURCE
+  // actually calls it, so the check cannot silently disappear again.
+  const editor = readFileSync(new URL('../src/mayocut/components/Editor.tsx', import.meta.url), 'utf8');
+  // Scope to the editor's own import handler: `importFiles` is also called
+  // elsewhere (stock assets, a single-file overlay), so a whole-file search
+  // would pass without the handler ever being fixed.
+  const start = editor.indexOf('async function onImport(files');
+  assert.ok(start > 0, 'the editor still has an onImport handler');
+  const handler = editor.slice(start, editor.indexOf('// ------------------------------------------------------------- media delete', start));
+  assert.match(handler, /fitsBudget\(need, await storageUsage\(\)\)/, 'pre-flight check present');
+  assert.ok(
+    handler.indexOf('fitsBudget(') < handler.indexOf('await importFiles('),
+    'the check has to run BEFORE the copy, or it is pure theatre',
+  );
+  assert.match(handler, /for \(const \{ sourceFile, \.\.\.item \} of items\)/, 'per-file writes, not Promise.all');
+  assert.ok(
+    !/await Promise\.all\(items\.map\(\(\{ sourceFile/.test(handler),
+    'a batch Promise.all lost every stored file when one write hit quota',
+  );
+  assert.match(handler, /writeFailures/, 'and the failures are named to the user');
+  assert.ok(
+    handler.includes('storedIds.includes(item.id)'),
+    'the success message must describe only files that were really stored',
+  );
 });
 await t('saved-vs-actual comparison catches a write that did not land', () => {
   const p = { id: 'p1', updatedAt: 5, main: [1], tracks: [1, 2] };
@@ -2990,12 +3325,26 @@ await t('every effect id has a family and either a transform or a paint step', (
   const stop = after.indexOf('\n  private ');
   const transformBody = stop > 0 ? after.slice(0, stop) : after;
   const paintBody = src.slice(src.indexOf('drawMainItem('));
+  // Cases declared inside the per-pixel effect switch.
+  const pixelStart = src.indexOf('if (Engine.PIXEL_EFFECTS.has(eff))');
+  const pixelEnd = src.indexOf('// The look\'s finish layer', pixelStart);
+  const pixelBody = pixelStart > 0 ? src.slice(pixelStart, pixelEnd) : '';
+  const PIXEL_CASES = new Set(
+    [...pixelBody.matchAll(/case "([a-z-]+)":/g)].map((m) => m[1]),
+  );
   const orphans = [];
   for (const ef of T.EFFECTS) {
     if (ef.id === 'none') continue;
     const inTransform = transformBody.includes(`case "${ef.id}"`) || transformBody.includes(`case '${ef.id}'`);
-    const inPaint = paintBody.includes(`eff === "${ef.id}"`);
-    if (!inTransform && !inPaint) orphans.push(ef.id);
+    // Three ways an effect can be implemented now: a transform case, a named
+    // paint step, or a case inside the per-pixel pass (the fourth wave). The
+    // pixel pass is a switch on `eff`, so its cases count the same way.
+    const inPaint = paintBody.includes(`eff === "${ef.id}"`) || paintBody.includes(`eff === '${ef.id}'`);
+    const inPixel = PIXEL_CASES.has(ef.id);
+    // A speed-warp effect (Hype ramp) is implemented in types.ts as a curve, not
+    // in the draw path at all — checking only engine.ts would call it orphaned.
+    const inCurve = T.effectSpeedCurve({ id: 'x', mediaId: 'm', in: 0, out: 4, speed: 1, reverse: false, effect: ef.id }) !== null;
+    if (!inTransform && !inPaint && !inPixel && !inCurve) orphans.push(ef.id);
   }
   assert.equal(orphans.length, 0, 'effects with no implementation: ' + orphans.join(', '));
 });
@@ -3099,7 +3448,15 @@ await t('every effect has a family and a display name', () => {
   assert.equal(T.EFFECTS.length, Object.keys(T.EFFECT_FAMILY).length, 'an effect is in one list but not the other');
 });
 await t('the named effects creators search for exist', () => {
-  for (const id of ['motion-blur', 'glow', 'chroma', 'light-rays', 'speed-push', 'beat-zoom', 'focus-in']) {
+  // "speed-push", "beat-zoom" and "focus-in" were removed on purpose: they were
+  // measured to be the same motion as existing entries (see the duplicate test
+  // below). What creators actually search for is still here — a speed ramp, a
+  // zoom punch and a focus pull are replaced by Hype ramp, Shockwave and Glow-up,
+  // which do those jobs with a real mechanism instead of another rescaled zoom.
+  for (const id of ['motion-blur', 'glow', 'chroma', 'light-rays']) {
+    assert.ok(T.EFFECTS.some((e2) => e2.id === id), `${id} missing from EFFECTS`);
+  }
+  for (const id of ['hype-ramp', 'shockwave', 'glow-up']) {
     assert.ok(T.EFFECTS.some((e2) => e2.id === id), `${id} missing from EFFECTS`);
   }
 });

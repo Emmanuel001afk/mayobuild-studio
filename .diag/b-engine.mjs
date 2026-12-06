@@ -4177,7 +4177,7 @@ function uid(prefix = "id") {
 }
 var clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 function speedCurveOf(c) {
-  const raw = c.curve;
+  const raw = effectSpeedCurve(c) ?? c.curve;
   if (!raw || raw.length < 2) return null;
   const pts = raw.filter((p) => Number.isFinite(p.at) && Number.isFinite(p.v)).map((p) => ({ at: clamp(p.at, 0, 1), v: clamp(p.v, 0.05, 16) })).sort((a, b) => a.at - b.at);
   if (pts.length < 2) return null;
@@ -4269,6 +4269,17 @@ function timeForDistance(c, L, x) {
     t += Math.abs(k) < 1e-9 ? w / g.a : w / (g.b - g.a) * Math.log(g.b / g.a);
   }
   return t;
+}
+var HYPE_RAMP_CURVE = [
+  { at: 0, v: 1 },
+  { at: 0.16, v: 0.55 },
+  { at: 0.34, v: 1.15 },
+  { at: 0.58, v: 3.4 },
+  { at: 0.86, v: 1.35 },
+  { at: 1, v: 1 }
+];
+function effectSpeedCurve(c) {
+  return c.effect === "hype-ramp" ? HYPE_RAMP_CURVE : null;
 }
 function mainClipDuration(c) {
   const srcIn = Number.isFinite(c.in) ? c.in : 0;
@@ -5342,6 +5353,21 @@ function fmtDuration(sec) {
   const h = Math.floor(m / 60);
   return `${h} h ${m % 60} min`;
 }
+function exportSpan(opts, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const from = Number.isFinite(opts.from) ? Math.max(0, opts.from) : 0;
+  const requested = Number.isFinite(opts.to) ? opts.to : dur;
+  const to = Math.min(dur, requested);
+  if (!Number.isFinite(to) || to - from <= 0.05) return null;
+  return { from, to };
+}
+var GIF_MAX_SECONDS = 120;
+function gifSpanMs(requestedMaxSeconds, timelineDuration) {
+  const dur = Number.isFinite(timelineDuration) ? Math.max(0, timelineDuration) : 0;
+  const asked = Number.isFinite(requestedMaxSeconds) ? Math.max(0.5, requestedMaxSeconds) : Infinity;
+  const seconds = Math.min(GIF_MAX_SECONDS, asked, dur);
+  return { seconds, truncated: dur > seconds + 0.05 };
+}
 
 // src/mayocut/audio-fx.ts
 var AUDIO_FX = [
@@ -5721,6 +5747,67 @@ function overlaySharesMainVideo(input) {
   const id = input.overlayMediaId;
   if (!id) return false;
   return input.mainMediaIds.includes(id);
+}
+var PLAY_START_EPSILON = 0.02;
+function playbackStartTime(t, duration) {
+  if (!Number.isFinite(t) || t <= PLAY_START_EPSILON) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (t >= duration - PLAY_START_EPSILON) return 0;
+  return t;
+}
+var COLD_START_BUDGET_MS = 700;
+function playStartBudgetMs(hasOnlyWarmSources) {
+  return hasOnlyWarmSources ? 0 : COLD_START_BUDGET_MS;
+}
+var WARM_AHEAD_SECONDS = 3;
+var WARM_AHEAD_CLIPS = 3;
+var HAVE_ENOUGH_DATA = 4;
+function warmTargets(a) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const id of a.activeMediaIds) add(id);
+  const ahead = a.spans.filter((s) => s.start > a.now && s.start - a.now <= WARM_AHEAD_SECONDS).sort((x, y) => x.start - y.start).slice(0, WARM_AHEAD_CLIPS);
+  for (const s of ahead) add(s.mediaId);
+  const limit = a.limit ?? 4;
+  return out.slice(0, Math.max(1, limit));
+}
+function mayPauseElement(input) {
+  if (input.paused) return false;
+  const active = input.activeMediaIds instanceof Set ? input.activeMediaIds : new Set(input.activeMediaIds);
+  const warm = input.warmMediaIds instanceof Set ? input.warmMediaIds : new Set(input.warmMediaIds);
+  if (active.has(input.mediaId)) return false;
+  if (warm.has(input.mediaId)) return false;
+  return true;
+}
+function seekCost(from, to, tolerance = 0.3) {
+  if (!Number.isFinite(from) || !Number.isFinite(to))
+    return { forward: false, expensive: true, needed: false };
+  const delta = to - from;
+  const needed = Math.abs(delta) > tolerance;
+  return {
+    forward: delta > 0,
+    expensive: delta < 0 || delta > 1.5,
+    needed
+  };
+}
+function stallCause(states) {
+  const live = states.filter((s) => !s.videoBroken);
+  if (!live.length) return "unknown";
+  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
+  if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
+  return "unknown";
+}
+var STALL_LOG_LIMIT = 40;
+function pushStall(log, entry) {
+  const next = log.length >= STALL_LOG_LIMIT ? log.slice(log.length - STALL_LOG_LIMIT + 1) : log.slice();
+  next.push(entry);
+  return next;
 }
 
 // src/mayocut/proxy.ts
@@ -6307,6 +6394,13 @@ function clonePropCurves(src) {
   return Object.keys(out).length ? out : void 0;
 }
 var MISSING_FRAME_LIMIT_MS = 250;
+var DITHER_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+var NEON_BANK = [
+  [255, 62, 214],
+  [64, 232, 255],
+  [160, 255, 96],
+  [255, 202, 40]
+];
 function adjustmentScale(previewMaxSide, W, H) {
   if (previewMaxSide <= 0) return 1;
   return Math.min(1, 1280 / Math.max(1, W, H));
@@ -6316,7 +6410,7 @@ function gradeScale(previewMaxSide, W, H, heavy) {
   const base = Math.min(1, previewMaxSide / Math.max(1, W, H));
   return heavy ? base * 0.6 : base;
 }
-var Engine = class {
+var Engine = class _Engine {
   project;
   media = /* @__PURE__ */ new Map();
   els = /* @__PURE__ */ new Map();
@@ -6373,6 +6467,24 @@ var Engine = class {
    */
   vigCols = new Float64Array(0);
   vhsPattern = null;
+  /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  fxCanvas = null;
+  /**
+   * Media that are loading/pre-decoding for an upcoming cut.
+   *
+   * Kept as a field because TWO places need the same answer: the loader, and the
+   * cleanup loop that pauses idle elements. When only the loader knew, the
+   * cleanup loop paused exactly the element being prepared.
+   */
+  warmSet = /* @__PURE__ */ new Set();
+  /** Set when the engine was created, so stall times read as "3.2 s in". */
+  createdAt = performance.now();
+  /** The wait in progress, and a bounded log of finished ones. */
+  stallOpen = null;
+  stallLog = [];
+  /** Fired when a wait starts (cause named) and when it ends (duration known). */
+  onStall;
+  onStallEnd;
   impulse = null;
   /**
    * Hit rectangles of the overlays drawn in the last draw() — canvas-space
@@ -6933,8 +7045,11 @@ var Engine = class {
     if (this.playing) return;
     if (this.duration() === 0) return;
     await this.ensureAudio();
-    if (this.t >= this.duration() - 0.02) this.t = 0;
-    await this.awaitFrameFor(this.t, 700);
+    this.t = playbackStartTime(this.t, this.duration());
+    this.syncElements(true);
+    this.onTime?.(this.t);
+    const cold = this.videosAwaitingFrame().length > 0;
+    await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
     this.lastNow = performance.now();
     this.lastPaintAt = 0;
@@ -6948,6 +7063,8 @@ var Engine = class {
   setBuffering(value) {
     if (this.buffering === value) return;
     this.buffering = value;
+    if (value) this.noteStallStart();
+    else this.noteStallEnd();
     this.onBufferingChange?.(value);
   }
   /** Only active visual sources can hold up the timeline. */
@@ -6967,7 +7084,13 @@ var Engine = class {
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
-      el.currentTime = target;
+      const cost = seekCost(el.currentTime, target);
+      const fast = el;
+      if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
+        fast.fastSeek(target);
+      } else {
+        el.currentTime = target;
+      }
     } catch {
       rec.seeking = false;
       return;
@@ -7166,6 +7289,35 @@ var Engine = class {
    * caller uses this before starting playback, which is what stops the first
    * moments of a clip from being black.
    */
+  /**
+   * Ask an element to have a SPECIFIC frame ready, while it is still off screen.
+   *
+   * `requestVideoLoad` only starts the network fetch, so the browser buffers
+   * from the start of the file and the first seek at the cut is a cold one.
+   * Parking the element a frame inside the clip it is about to play means the
+   * decoder has already opened that GOP by the time the playhead arrives.
+   *
+   * Deliberately cheap and safe: only moves an element that is NOT playing and
+   * has not already got data for that position. It must never fight playback, so
+   * a warm target that is also on screen is left completely alone.
+   */
+  prerollVideoLoad(mediaId, to) {
+    const rec = this.els.get(mediaId);
+    if (!rec || rec.videoBroken || !(rec.el instanceof HTMLVideoElement)) return;
+    const video = rec.el;
+    if (!video.paused) return;
+    if (rec.seeking) return;
+    if (video.readyState >= HAVE_ENOUGH_DATA) return;
+    const target = Math.max(0, to);
+    if (!Number.isFinite(target)) return;
+    if (Math.abs(video.currentTime - target) < 0.1) return;
+    try {
+      const el = video;
+      if (typeof el.fastSeek === "function") el.fastSeek(target);
+      else video.currentTime = target;
+    } catch {
+    }
+  }
   awaitFrameFor(t, budgetMs = 700) {
     const comp = resolveComposition(this.project, t);
     const pending = [];
@@ -7217,7 +7369,7 @@ var Engine = class {
       if (!this.exporting && this.videosAwaitingFrame().length) {
         if (!this.buffering) {
           this.setBuffering(true);
-          if (this.allActiveVideosCold()) {
+          if (this.allActiveVideosCold() && !this.anyElementAudible()) {
             for (const [id, rec] of this.els) {
               const el = rec.el;
               if (el && !el.paused) el.pause?.();
@@ -7285,6 +7437,66 @@ var Engine = class {
    * catching up while another is happily showing a frame, and in that case
    * stopping the transport is the wrong call.
    */
+  /**
+   * Is anything currently making sound?
+   *
+   * Used to decide whether a stall is allowed to stop the world. Silencing a
+   * running soundtrack to wait for a picture is never the right trade.
+   */
+  anyElementAudible() {
+    for (const rec of this.els.values()) {
+      const el = rec.el;
+      if (el && !el.paused && (el.volume ?? 0) > 1e-3) return true;
+      const fb = rec.audioFallback;
+      if (fb && !fb.paused && (fb.volume ?? 0) > 1e-3) return true;
+      if (rec.bufSrc) return true;
+    }
+    return false;
+  }
+  /**
+   * Which clips are on screen right now, and what state their decoders are in.
+   *
+   * Exposed so a stall can be REPORTED with its cause instead of guessed at.
+   */
+  activePlaybackStates() {
+    const out = [];
+    const sample = sampleTimeline(this.project, this.t);
+    for (const s of sample.main) {
+      const rec = this.els.get(s.clip.mediaId);
+      if (!rec || !(rec.el instanceof HTMLVideoElement)) continue;
+      out.push({
+        readyState: rec.el.readyState,
+        seeking: !!rec.seeking,
+        warm: !!rec.warm,
+        videoBroken: !!rec.videoBroken
+      });
+    }
+    return out;
+  }
+  /** Record the start of a wait, with its cause. Ends when buffering clears. */
+  noteStallStart() {
+    const cause = stallCause(this.activePlaybackStates());
+    const t = this.t;
+    const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
+    this.stallOpen = {
+      at: Math.round(performance.now() - this.createdAt),
+      cause,
+      clip: span?.clip.id ?? "\u2014"
+    };
+    this.onStall?.(cause, {
+      at: this.stallOpen.at,
+      cause,
+      clip: this.stallOpen.clip
+    });
+  }
+  noteStallEnd() {
+    if (!this.stallOpen) return;
+    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    this.stallLog = pushStall(this.stallLog, done);
+    this.stallOpen = null;
+    this.onStallEnd?.(done);
+  }
   allActiveVideosCold() {
     const sample = sampleTimeline(this.project, this.t);
     const states = [];
@@ -7349,8 +7561,21 @@ var Engine = class {
     }
     const spans = mainSpans(this.project);
     const t = this.t;
-    const next = spans.find((s) => s.start > t && s.start - t <= 3);
-    if (next) this.requestVideoLoad(next.clip.mediaId);
+    const activeNow = /* @__PURE__ */ new Set();
+    for (const s of sampleTimeline(this.project, t).main) activeNow.add(s.clip.mediaId);
+    this.warmSet = new Set(
+      warmTargets({
+        activeMediaIds: [...activeNow],
+        spans: spans.map((s) => ({ mediaId: s.clip.mediaId, start: s.start })),
+        now: t
+      })
+    );
+    for (const id of this.warmSet) {
+      if (activeNow.has(id)) continue;
+      this.requestVideoLoad(id);
+      const span = spans.find((s) => s.clip.mediaId === id && s.start > t);
+      if (span) this.prerollVideoLoad(id, span.clip.in + 1 / 30);
+    }
     const activeIds = /* @__PURE__ */ new Set();
     const sample = sampleTimeline(this.project, t);
     for (const s of sample.main) {
@@ -7452,8 +7677,21 @@ var Engine = class {
     for (const [id, rec] of this.els) {
       if (activeIds.has(id)) continue;
       const e = rec.el;
-      if (e && !e.paused) e.pause?.();
-      if (rec.audioFallback && !rec.audioFallback.paused) rec.audioFallback.pause();
+      const mayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!e?.paused
+      });
+      if (mayPause && e && !e.paused) e.pause?.();
+      const fallbackMayPause = mayPauseElement({
+        mediaId: id,
+        activeMediaIds: activeIds,
+        warmMediaIds: this.warmSet,
+        paused: !!rec.audioFallback?.paused
+      });
+      if (fallbackMayPause && rec.audioFallback && !rec.audioFallback.paused)
+        rec.audioFallback.pause();
     }
   }
   activeAudioEls() {
@@ -8192,6 +8430,13 @@ var Engine = class {
       const px = Math.round((1 - ramp) * H * 0.018 * 10) / 10;
       if (px > 0.05) filterCss = (filterCss + ` blur(${px}px)`).trim();
     }
+    if (eff === "glow-up") {
+      const p = clamp014(localT / 0.9);
+      const soft = (1 - p) * H * 0.02;
+      const sat = 0.55 + p * 0.85;
+      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
+      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+    }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
     if (scaleMul !== 1) {
@@ -8294,6 +8539,30 @@ var Engine = class {
       }
       ctx.restore();
     }
+    if (eff === "aura-pulse") {
+      const beat = 1.15;
+      const phase = localT / beat;
+      const swell = Math.pow(0.5 + 0.5 * Math.sin(phase * Math.PI * 2), 1.6);
+      const bank = this.neonColour(localT * 0.5);
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = a * (0.16 + swell * 0.78);
+      ctx.filter = `blur(${Math.max(4, H * 0.035).toFixed(1)}px) saturate(1.5) brightness(1.12)`;
+      ctx.drawImage(el, 0, 0, W, H);
+      ctx.filter = "none";
+      const g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.62);
+      g.addColorStop(
+        0,
+        `rgba(${bank[0]},${bank[1]},${bank[2]},${(0.16 + swell * 0.55).toFixed(3)})`
+      );
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalCompositeOperation = "overlay";
+      ctx.globalAlpha = a;
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
     if (eff === "motion-blur") {
       const trail = Math.max(2, Math.round(W * 0.02));
       ctx.save();
@@ -8305,6 +8574,219 @@ var Engine = class {
       }
       ctx.restore();
       ctx.globalAlpha = a;
+    }
+    if (eff === "dither") {
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "saturation";
+      ctx.fillStyle = "#808080";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+      ctx.globalAlpha = a;
+    }
+    if (_Engine.PIXEL_EFFECTS.has(eff)) {
+      switch (eff) {
+        case "neon-edge": {
+          const bank = this.neonColour(localT);
+          this.pixelPass(W, H, a, 480, (p) => {
+            const e = Math.max(p.edge(), p.edge());
+            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const base = p.lum * 18;
+            return [
+              Math.min(255, base + bank[0] * glow),
+              Math.min(255, base + bank[1] * glow),
+              Math.min(255, base + bank[2] * glow),
+              255
+            ];
+          });
+          break;
+        }
+        case "heat-haze": {
+          const rows = 270;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const shift = Math.sin(p.ny * rows * 0.32 + localT * 5.4) * 0.02 * (1 - p.ny * 0.5);
+            const c2 = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            return [
+              Math.min(255, c2[0] * 1.04 + 6),
+              Math.min(255, c2[1] * 1.01 + 3),
+              Math.min(255, c2[2] * 0.97),
+              255
+            ];
+          });
+          break;
+        }
+        case "shockwave": {
+          const life = Math.min(1, localT / 0.9);
+          const radius = 0.1 + life * 0.75;
+          this.pixelPass(W, H, a, 640, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            const band = Math.exp(-Math.pow((d - radius) * 12, 2));
+            const pull = (1 - Math.min(1, d / radius)) * 0.09 * (1 - life);
+            const su = p.nx - dx * pull;
+            const sv = p.ny - dy * pull;
+            const c2 = p.sample(su, sv);
+            const lift = band * 120;
+            return [
+              Math.min(255, c2[0] + lift),
+              Math.min(255, c2[1] + lift * 0.9),
+              Math.min(255, c2[2] + lift * 0.8),
+              255
+            ];
+          });
+          break;
+        }
+        case "ripple": {
+          this.pixelPass(W, H, a, 560, (p) => {
+            const dx = p.nx - 0.5;
+            const dy = p.ny - 0.5;
+            const d = Math.sqrt(dx * dx + dy * dy) * 2;
+            const wave = Math.sin(d * 22 - localT * 7);
+            const c2 = p.sample(
+              Math.min(1, Math.max(0, p.nx + dx * wave * 0.05)),
+              Math.min(1, Math.max(0, p.ny + dy * wave * 0.05))
+            );
+            const crest = 1 + wave * 0.16;
+            return [
+              Math.min(255, c2[0] * crest),
+              Math.min(255, c2[1] * crest),
+              Math.min(255, c2[2] * crest),
+              255
+            ];
+          });
+          break;
+        }
+        case "glass": {
+          this.pixelPass(W, H, a, 520, (p) => {
+            const cellX = Math.floor(p.nx * 5);
+            const cellY = Math.floor(p.ny * 4);
+            const seed = (cellX * 73 + cellY * 191) % 17 / 17;
+            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+            const offY = (seed - 0.5) * 0.02;
+            const c2 = p.sample(
+              Math.min(1, Math.max(0, p.nx + offX)),
+              Math.min(1, Math.max(0, p.ny + offY))
+            );
+            const seamX = Math.abs(p.nx * 5 % 1 - 0.5);
+            const seamY = Math.abs(p.ny * 4 % 1 - 0.5);
+            const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
+            return [
+              Math.min(255, c2[0] + seam * 42),
+              Math.min(255, c2[1] + seam * 48),
+              Math.min(255, c2[2] + seam * 62),
+              255
+            ];
+          });
+          break;
+        }
+        case "dither": {
+          this.pixelPass(W, H, a, 240, (p) => {
+            const bx = p.x & 3;
+            const by = p.y & 3;
+            const threshold = (DITHER_BAYER[by * 4 + bx] + 0.5) / 16;
+            return p.lum > threshold ? [236, 244, 255, 255] : [16, 20, 34, 255];
+          });
+          break;
+        }
+        case "halftone": {
+          this.pixelPass(W, H, a, 420, (p) => {
+            const px = (p.nx + p.ny * 0.42) * 62 + localT * 0.5;
+            const py = (p.ny - p.nx * 0.18) * 62;
+            const fx = px - Math.floor(px) - 0.5;
+            const fy = py - Math.floor(py) - 0.5;
+            const dist = Math.sqrt(fx * fx + fy * fy);
+            const dot = dist < 0.14 + p.lum * 0.34;
+            return dot ? [26, 24, 30, 255] : [246, 240, 226, 255];
+          });
+          break;
+        }
+        case "xray": {
+          this.pixelPass(W, H, a, 560, (p) => {
+            const e = p.edge();
+            const inv = 1 - p.lum;
+            const edge = e > 0.22 ? (e - 0.22) * 150 : 0;
+            return [
+              Math.min(255, inv * 205 + edge * 0.5),
+              Math.min(255, inv * 226 + edge * 0.8),
+              Math.min(255, inv * 255 + edge),
+              255
+            ];
+          });
+          break;
+        }
+        case "strobe": {
+          const beat = 0.28;
+          const on = localT % (beat * 2) < beat * 0.28;
+          const k = on ? 0.12 : 1.06;
+          this.pixelPass(W, H, a, 320, (p) => [
+            Math.min(255, p.r * k),
+            Math.min(255, p.g * k),
+            Math.min(255, p.b * k),
+            255
+          ]);
+          break;
+        }
+        case "displace": {
+          this.pixelPass(W, H, a, 520, (p) => {
+            const band = Math.floor(p.ny * 26);
+            const n2 = Math.sin(band * 12.9898 + localT * 3.7) * 0.5 + 0.5;
+            const shift = (n2 - 0.5) * 0.08;
+            const c2 = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
+            const fringe = Math.abs(shift) * 220;
+            return [Math.min(255, c2[0] + fringe), c2[1], Math.max(0, c2[2] - fringe * 0.5), 255];
+          });
+          break;
+        }
+        case "mirror-world": {
+          const sep = 0.015 + 0.035 * Math.abs(Math.sin(localT * 1.1));
+          this.pixelPass(W, H, a, 520, (p) => {
+            const gap = Math.abs(p.nx - 0.5);
+            if (gap < sep) {
+              const mirrorU = p.nx < 0.5 ? 0.5 - gap : 0.5 + gap;
+              const c2 = p.sample(mirrorU, p.ny);
+              const dim = 0.45 + gap / Math.max(1e-3, sep) * 0.3;
+              return [c2[0] * dim, c2[1] * dim, c2[2] * dim + 22, 255];
+            }
+            return [p.r, p.g, p.b, 255];
+          });
+          break;
+        }
+        case "color-freeze": {
+          const drain = localT < 0.45 ? localT / 0.45 : Math.max(0, 1 - (localT - 0.45) / 0.7);
+          const k = Math.min(1, Math.max(0, drain));
+          const bank = this.neonColour(localT * 0.25);
+          this.pixelPass(W, H, a, 400, (p) => {
+            const flat = 0.3 + 0.3 * p.lum;
+            return [
+              Math.min(255, p.r * (1 - k) + bank[0] * flat * k),
+              Math.min(255, p.g * (1 - k) + bank[1] * flat * k),
+              Math.min(255, p.b * (1 - k) + bank[2] * flat * k),
+              255
+            ];
+          });
+          break;
+        }
+        case "glow-up": {
+          const prog = Math.min(1, localT / 0.9);
+          const streakX = -0.3 + prog * 1.6;
+          this.pixelPass(W, H, a, 560, (p) => {
+            const d = Math.abs(p.nx - streakX);
+            const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
+            const sat = 1 + (1 - prog) * 0.9;
+            const grey = p.lum * 255;
+            return [
+              Math.min(255, (p.r - grey) * sat + grey + streak * 210),
+              Math.min(255, (p.g - grey) * sat + grey + streak * 235),
+              Math.min(255, (p.b - grey) * sat + grey + streak * 255),
+              255
+            ];
+          });
+          break;
+        }
+        default:
+          break;
+      }
     }
     const finish = finishFor(c.filter);
     if (finish) paintFinish(ctx, finish, W, H, a);
@@ -8382,14 +8864,6 @@ var Engine = class {
         r.tx = Math.sin(localT * 1.1 + seed) * W * 8e-3;
         break;
       }
-      case "tilt-down":
-        r.ty = H * 0.045 * clamp014(localT / Math.max(0.6, dur));
-        r.scale = 1.06;
-        break;
-      case "roll":
-        r.rot = (clamp014(localT / Math.max(1e-3, dur)) - 1) * Math.PI * 2;
-        r.scale = 1.12;
-        break;
       case "float": {
         const seed = hashId(c.id);
         r.ty = Math.sin(localT * 2.1 + seed) * H * 0.012;
@@ -8397,9 +8871,6 @@ var Engine = class {
         r.scale = 1.04;
         break;
       }
-      case "breathe":
-        r.scale = 1.02 + 0.028 * (0.5 - 0.5 * Math.cos(localT / 4 * Math.PI * 2));
-        break;
       case "jitter": {
         const seed = hashId(c.id);
         const n2 = (a) => Math.sin(localT * a + seed) * Math.sin(localT * (a * 0.37) + seed * 3);
@@ -8417,16 +8888,6 @@ var Engine = class {
         r.scale = 1.18;
         break;
       }
-      case "dolly-in":
-        r.scale = 1 + 0.16 * clamp014(localT / Math.max(1e-3, dur));
-        break;
-      case "dolly-out":
-        r.scale = 1.16 - 0.16 * clamp014(localT / Math.max(1e-3, dur));
-        break;
-      case "tilt-shift":
-        r.scale = 1.08;
-        r.ty = (clamp014(localT / Math.max(1e-3, dur)) - 0.5) * H * 0.03;
-        break;
       case "earthquake": {
         const seed = hashId(c.id);
         const env = Math.exp(-(localT % 1.6 / 0.9));
@@ -8446,29 +8907,6 @@ var Engine = class {
       // Each of these also has a paint step in drawMainItem; this half only
       // decides where the frame sits. Splitting them keeps the transform
       // function free of canvas work, which is what lets the audit test it.
-      case "speed-push": {
-        const k2 = clamp014(localT / Math.max(1e-3, dur));
-        r.scale = 1 + 0.16 * k2 * k2;
-        break;
-      }
-      case "beat-zoom": {
-        const beat = localT % 0.5 / 0.5;
-        r.scale = 1 + 0.09 * Math.pow(1 - beat, 3);
-        break;
-      }
-      case "drift-up":
-        r.ty = -0.06 * (localT / Math.max(1e-3, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "drift-down":
-        r.ty = 0.06 * (localT / Math.max(1e-3, dur)) * H;
-        r.scale = 1.08;
-        break;
-      case "focus-in": {
-        const k2 = clamp014(localT / 0.6);
-        r.scale = 1.03 - 0.03 * k2;
-        break;
-      }
       case "chroma":
         r.scale = 1.01 + 0.01 * Math.sin(localT * 1.7);
         break;
@@ -8478,6 +8916,114 @@ var Engine = class {
     return r;
   }
   /** Glitch bursts: ~70 ms window every ~500 ms, deterministic per clip. */
+  /**
+   * Which effects are built by rewriting pixels rather than moving them.
+   *
+   * The distinction is the whole point of the fourth wave. 30 of the original
+   * 36 effects were scale/rotate/translate with different numbers, which is why
+   * the catalogue read as "they all look similar". These rewrite the frame.
+   */
+  static PIXEL_EFFECTS = /* @__PURE__ */ new Set([
+    "neon-edge",
+    "heat-haze",
+    "shockwave",
+    "ripple",
+    "glass",
+    "dither",
+    "halftone",
+    "xray",
+    "strobe",
+    "displace",
+    "mirror-world",
+    "color-freeze",
+    "glow-up"
+  ]);
+  /**
+   * Per-pixel effect pass.
+   *
+   * Works on a REDUCED copy of the frame, not the full grid. Two reasons: the
+   * per-pixel loops are the most expensive thing in draw(), and on a phone a
+   * full 1080p readback per frame during playback is a frame-rate disaster.
+   * Downscaling to a long edge of `passSide` and scaling back up also gives the
+   * dither/halftone family their characteristic chunky grain for free.
+   *
+   * The callback gets a REAL view of the frame, not a formula that stands in for
+   * one: `sample(u,v)` reads an actual neighbour pixel and `edge(u,v)` is a real
+   * luminance gradient over the actual buffer. The first version of this helper
+   * synthesised both from sine waves, which produced a uniform noise field no
+   * matter what the footage was — an effect that is wired up but does not look at
+   * the picture is worse than no effect at all, and the screenshot showed it
+   * immediately.
+   */
+  pixelPass(W, H, alpha, passSide, fn) {
+    const src = this.canvas;
+    if (!src) return false;
+    const k = Math.min(1, passSide / Math.max(W, H));
+    const pw = Math.max(8, Math.round(W * k));
+    const ph = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = pw;
+    work.height = ph;
+    const wctx = work.getContext("2d");
+    const ctx = this.ctx;
+    if (!wctx || !ctx) return false;
+    wctx.clearRect(0, 0, pw, ph);
+    wctx.drawImage(src, 0, 0, pw, ph);
+    const img = wctx.getImageData(0, 0, pw, ph);
+    const d = img.data;
+    const at = (x, y) => {
+      const cx = Math.min(pw - 1, Math.max(0, x | 0));
+      const cy = Math.min(ph - 1, Math.max(0, y | 0));
+      const i = (cy * pw + cx) * 4;
+      return [d[i], d[i + 1], d[i + 2]];
+    };
+    const lumaAt = (x, y) => {
+      const c = at(x, y);
+      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    };
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const i = (y * pw + x) * 4;
+        const lum = lumaAt(x, y);
+        const view2 = {
+          r: d[i],
+          g: d[i + 1],
+          b: d[i + 2],
+          x,
+          y,
+          nx: pw > 1 ? x / (pw - 1) : 0,
+          ny: ph > 1 ? y / (ph - 1) : 0,
+          lum,
+          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+          // Real Sobel-lite: horizontal + vertical luminance gradient.
+          edge: () => {
+            const gx = Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
+            const gy = Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
+            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+          }
+        };
+        const out = fn(view2);
+        d[i] = out[0];
+        d[i + 1] = out[1];
+        d[i + 2] = out[2];
+        d[i + 3] = out[3];
+      }
+    }
+    wctx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(work, 0, 0, W, H);
+    ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+  /** Which colour the neon/colour-freeze effects are currently using. */
+  neonColour(t) {
+    const i = Math.floor(Math.abs(t) / 1.6) % NEON_BANK.length;
+    return NEON_BANK[i];
+  }
   glitchWindow(localT) {
     const seed = hashId("g") + localT * 10 | 0;
     void seed;
@@ -10559,7 +11105,8 @@ var Engine = class {
     if (!this.canvas) throw new Error("Canvas not ready");
     const fps = Math.min(20, Math.max(6, opts.fps ?? 12));
     const maxSide = Math.min(720, Math.max(160, opts.maxSide ?? 480));
-    const maxSeconds = Math.min(120, Math.max(1, opts.maxSeconds ?? 20));
+    const span = gifSpanMs(opts.maxSeconds, this.duration());
+    const maxSeconds = span.seconds;
     const base = ASPECTS[this.project.aspect];
     const k = maxSide / Math.max(base.w, base.h);
     const W = Math.max(16, Math.round(base.w * k / 2) * 2);
@@ -10848,9 +11395,9 @@ var Engine = class {
    */
   async exportAudioWav(onProgress, opts = {}) {
     const sr = Math.min(48e3, Math.max(22050, opts.sampleRate ?? 44100));
-    const from = Math.max(0, opts.from ?? 0);
-    const to = Math.min(opts.to ?? this.duration(), 60 * 30);
-    if (to - from <= 0.05) throw new Error("Nothing to export \u2014 add media first");
+    const span = exportSpan(opts, this.duration());
+    if (!span) throw new Error("Nothing to export \u2014 add media first");
+    const { from, to } = span;
     const OCtor = window.OfflineAudioContext ?? window.webkitOfflineAudioContext;
     if (!OCtor) throw new Error("Offline audio rendering isn't available in this browser");
     const frames = Math.ceil((to - from) * sr);
