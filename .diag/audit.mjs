@@ -2723,8 +2723,29 @@ await t('a WARM clip that dips below readyState 2 does NOT stop the show', () =>
   assert.equal(PB.blocksPlayback({ readyState: 0, seeking: false, warm: true, videoBroken: false }), false);
   assert.equal(PB.blocksPlayback({ readyState: 1, seeking: false, warm: true, videoBroken: false }), false);
 });
-await t('a seek in flight DOES hold, because the frame is coming', () => {
+await t('a SYNC seek in flight holds, because the picture is being taken somewhere new', () => {
   assert.equal(PB.blocksPlayback({ readyState: 3, seeking: true, warm: true, videoBroken: false }), true);
+  assert.equal(
+    PB.blocksPlayback({ readyState: 3, seeking: true, blocksWhileSeeking: true, warm: true, videoBroken: false }),
+    true,
+    'an explicitly-blocking seek holds',
+  );
+});
+await t('a DRIFT correction does NOT hold the transport — the report that made this necessary', () => {
+  // "2 min 55 s video: preparing video shows throughout and the video barely
+  // plays." A long clip on a phone cannot decode at real time, so the loop
+  // issued a corrective seek over and over. Every one of them froze the whole
+  // transport, so the show spent its life in "Preparing video…".
+  const drift = { readyState: 1, seeking: true, blocksWhileSeeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.blocksPlayback(drift), false, 'a nudge must not stop the picture that is playing');
+  // And the same latch must not hard-stop everything either.
+  assert.equal(PB.shouldHardStop([drift]), false);
+});
+await t('a drift seek is never BLAMED for a stall it did not cause', () => {
+  const drifting = { readyState: 3, seeking: true, blocksWhileSeeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([drifting]), 'unknown', 'the badge must not say "seek" for a non-blocking seek');
+  const blocking = { readyState: 3, seeking: true, blocksWhileSeeking: true, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([blocking]), 'seek');
 });
 await t('a clip that can never decode never holds the transport', () => {
   const s = { readyState: 0, seeking: true, warm: false, videoBroken: true };
@@ -2802,6 +2823,55 @@ await t('the ENGINE actually uses the warm guard, not just the policy', () => {
     !/const mayPause = (true|false);/.test(sync),
     'the guard was replaced with a constant',
   );
+  // --- the fix for "preparing throughout a 2:55 video" must be WIRED, not just
+  // present in playback.ts. Calling the policy and then ignoring which kind of
+  // seek it asked for would reproduce the bug exactly: every correction would
+  // default to a blocking "sync" seek.
+  assert.match(
+    sync,
+    /const decision = driftCorrection\(\{/,
+    'syncElements does not consult the drift-correction policy',
+  );
+  assert.match(
+    sync,
+    /if \(decision\.seek\)[\s\S]{0,220}?decision\.kind,/,
+    'the seek kind from the policy is not passed to seekEl — every correction would block',
+  );
+  // Scoped to the MAIN-TRACK drift path on purpose. Two other bare comparisons
+  // in this function are deliberate and must stay: the frozen-frame branch
+  // (`currentTime - at`, 0.02) is a genuine sync seek, and a reversed overlay
+  // frame-steps by design.
+  const mainDriftStart = sync.indexOf('const local = s.sourceTime;');
+  const mainDriftEnd = sync.indexOf('const rate = s.playbackRate;', mainDriftStart);
+  assert.ok(mainDriftStart > 0 && mainDriftEnd > mainDriftStart, 'main drift branch moved');
+  const mainDrift = sync.slice(mainDriftStart, mainDriftEnd);
+  assert.ok(
+    !/Math\.abs\(el\.currentTime - local\) > tol(erance)?\)\s*\n\s*this\.seekEl\(/.test(mainDrift),
+    'a bare tolerance comparison still issues a blocking seek on the main track',
+  );
+  // The latch must be cleared when the seek ends, or a stale "drift" would
+  // excuse the next genuine cut from holding the transport.
+  // Recording the kind is what makes the whole fix real: passing "drift" into
+  // seekEl is useless if the record never stores it, because every state reader
+  // derives `blocksWhileSeeking` from `rec.seekKind`. Without this line the bug
+  // comes straight back and no runtime policy test can see it.
+  assert.match(
+    src,
+    /rec\.seeking = true;\s*\n\s*rec\.seekKind = kind;/,
+    'seekEl does not record the seek kind, so every seek defaults to blocking',
+  );
+  assert.match(
+    src,
+    /private seekEl\(rec: ElRecord, mediaId: string, to: number, kind: SeekKind = "sync"\)/,
+    'seekEl must default to a blocking sync seek, not to drift',
+  );
+  // Both the `seeked` handler and the 600 ms watchdog must clear it — a stale
+  // "drift" left behind would excuse the next genuine cut from holding.
+  const clearKindMatches = src.match(/rec\.seeking = false;\s*\n\s*(?:\/\/[^\n]*\n\s*)*rec\.seekKind = undefined;/g) ?? [];
+  assert.ok(
+    clearKindMatches.length >= 2,
+    `seekKind is cleared in ${clearKindMatches.length} place(s); both the seeked handler and the watchdog must clear it`,
+  );
   // The shadow <audio> element that carries a broken video's sound is paused by
   // the same loop, and needs the same guard. It has its own answer because it is
   // a different element with its own paused state.
@@ -2834,6 +2904,78 @@ await t('a stall cannot silence the edit — the hard stop checks for audio firs
     /allActiveVideosCold\(\) && !this\.anyElementAudible\(\)/,
     'the hard stop runs without checking whether anything is still audible',
   );
+});
+await t('drift correction: the loop nudges without ever stopping the show', () => {
+  const base = {
+    drift: 0,
+    tolerance: 0.3,
+    playing: true,
+    seekInFlight: false,
+    msSinceLastCorrection: 10_000,
+  };
+  // Inside tolerance: leave the decoder alone entirely.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.2 }).seek, false);
+  assert.equal(PB.driftCorrection({ ...base, drift: -0.2 }).seek, false, 'drift can be either sign');
+  // A real slip while playing is maintenance, not a stop.
+  const nudge = PB.driftCorrection({ ...base, drift: 0.5 });
+  assert.equal(nudge.seek, true);
+  assert.equal(nudge.kind, 'drift', 'a mid-clip correction must never block the transport');
+  // A gross slip means the wrong part of the clip is on screen: that IS a stop.
+  const resync = PB.driftCorrection({ ...base, drift: -2.4 });
+  assert.equal(resync.seek, true);
+  assert.equal(resync.kind, 'sync', 'showing the wrong scene must be corrected, not ignored');
+  // Never pile a second seek onto one in flight.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.5, seekInFlight: true }).seek, false);
+  // Nor hammer the decoder faster than it can act.
+  assert.equal(
+    PB.driftCorrection({ ...base, drift: 0.5, msSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_MS - 1 }).seek,
+    false,
+    'within the cooldown the decoder is left alone',
+  );
+  assert.equal(
+    PB.driftCorrection({ ...base, drift: 0.5, msSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_MS }).seek,
+    true,
+    'at the cooldown it may correct again',
+  );
+  // A corrupt position must not trigger a seek.
+  assert.equal(PB.driftCorrection({ ...base, drift: Number.NaN }).seek, false);
+  // Paused/scrubbing: there is no playing picture to protect, so take it there.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.5, playing: false }).kind, 'sync');
+  // A non-blocking threshold must line up with the resync limit.
+  assert.ok(PB.DRIFT_RESYNC_SECONDS > 0.3, 'resync must be well beyond ordinary drift');
+});
+await t('the fix actually prevents the freeze it was written for (arithmetic, not opinion)', () => {
+  // Replays the measurement in .diag/sim-freeze-loop.mjs in miniature: a decoder
+  // at 0.85x against a 1.0x clock produces drift that grows past tolerance every
+  // second. Count how many of those corrections would freeze the transport.
+  const frameDt = 1 / 30;
+  const clipLen = 60;
+  let elT = 0;
+  let t = 0;
+  let frozenSeek = 0;
+  let freeSeek = 0;
+  let lastDriftAt = -Infinity;
+  let now = 0;
+  while (t < clipLen) {
+    now += frameDt * 1000;
+    elT += frameDt * 0.85;
+    t += frameDt;
+    const d = PB.driftCorrection({
+      drift: elT - t,
+      tolerance: 0.3,
+      playing: true,
+      seekInFlight: false,
+      msSinceLastCorrection: now - lastDriftAt,
+    });
+    if (d.seek) {
+      lastDriftAt = now;
+      elT = t; // the seek lands on target
+      if (d.kind === 'drift') freeSeek++;
+      else frozenSeek++;
+    }
+  }
+  assert.equal(frozenSeek, 0, `ordinary drift must never freeze the transport (got ${frozenSeek})`);
+  assert.ok(freeSeek > 5, `the loop must still correct the drift (got ${freeSeek} corrections)`);
 });
 await t('a stall names its cause, because the three look identical on screen', () => {
   // "It shows preparing at random" is unanswerable without this. A cold decoder,

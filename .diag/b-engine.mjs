@@ -5727,9 +5727,24 @@ function applyHsl(d, set) {
 var HAVE_CURRENT_DATA = 2;
 function blocksPlayback(s) {
   if (s.videoBroken) return false;
-  if (s.seeking) return true;
+  if (s.seeking) return s.blocksWhileSeeking !== false;
   if (s.readyState >= HAVE_CURRENT_DATA) return false;
   return !s.warm;
+}
+var DRIFT_SEEK_COOLDOWN_MS = 900;
+var DRIFT_RESYNC_SECONDS = 1.5;
+function driftCorrection(input) {
+  const none = { seek: false, kind: "drift" };
+  if (!Number.isFinite(input.drift)) return none;
+  const abs = Math.abs(input.drift);
+  if (abs <= input.tolerance) return none;
+  if (abs > DRIFT_RESYNC_SECONDS) return { seek: true, kind: "sync" };
+  if (!input.playing) return { seek: true, kind: "sync" };
+  if (input.seekInFlight) return none;
+  const cooldown = input.cooldownMs ?? DRIFT_SEEK_COOLDOWN_MS;
+  const since = Number.isFinite(input.msSinceLastCorrection) ? input.msSinceLastCorrection : Number.POSITIVE_INFINITY;
+  if (since < cooldown) return none;
+  return { seek: true, kind: "drift" };
 }
 function shouldHardStop(states) {
   const relevant = states.filter((s) => !s.videoBroken);
@@ -5798,7 +5813,7 @@ function seekCost(from, to, tolerance = 0.3) {
 function stallCause(states) {
   const live = states.filter((s) => !s.videoBroken);
   if (!live.length) return "unknown";
-  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.seeking && s.blocksWhileSeeking !== false)) return "seek";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
   return "unknown";
@@ -7077,13 +7092,15 @@ var Engine = class _Engine {
    * paused every element, which on several browsers cancels the very seek that
    * would have cleared the condition, and the transport stayed stuck.
    */
-  seekEl(rec, mediaId, to) {
+  seekEl(rec, mediaId, to, kind = "sync") {
     const el = rec.videoBroken && rec.audioFallback ? rec.audioFallback : rec.el;
     if (el instanceof HTMLImageElement) return;
     const target = Math.max(0, to);
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
+      rec.seekKind = kind;
+      if (kind === "drift") rec.lastDriftSeekAt = performance.now();
       const cost = seekCost(el.currentTime, target);
       const fast = el;
       if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
@@ -7099,9 +7116,11 @@ var Engine = class _Engine {
     rec.seekTimer = window.setTimeout(() => {
       rec.seekTimer = void 0;
       rec.seeking = false;
+      rec.seekKind = void 0;
     }, 600);
     const clear = () => {
       rec.seeking = false;
+      rec.seekKind = void 0;
       if (rec.seekTimer) {
         window.clearTimeout(rec.seekTimer);
         rec.seekTimer = void 0;
@@ -7155,6 +7174,7 @@ var Engine = class _Engine {
       if (blocksPlayback({
         readyState: el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       })) {
@@ -7467,6 +7487,7 @@ var Engine = class _Engine {
       out.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7506,6 +7527,7 @@ var Engine = class _Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7518,6 +7540,7 @@ var Engine = class _Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7595,8 +7618,21 @@ var Engine = class _Engine {
         }
         const local = s.sourceTime;
         const tolerance = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-        if (Math.abs(el.currentTime - local) > tolerance)
-          this.seekEl(rec ?? this.ensureMediaRec(s.clip.mediaId), s.clip.mediaId, local);
+        const decision = driftCorrection({
+          drift: el.currentTime - local,
+          tolerance,
+          playing: this.playing,
+          seekInFlight: !!rec?.seeking,
+          msSinceLastCorrection: rec?.lastDriftSeekAt ? performance.now() - rec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+          cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+        });
+        if (decision.seek)
+          this.seekEl(
+            rec ?? this.ensureMediaRec(s.clip.mediaId),
+            s.clip.mediaId,
+            local,
+            decision.kind
+          );
         {
           const rate = s.playbackRate;
           const safe = Number.isFinite(rate) && rate > 0 ? Math.min(16, rate) : 1;
@@ -7635,8 +7671,16 @@ var Engine = class _Engine {
           } else {
             this.stopBufSource(c.mediaId);
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const orec = this.ensureMediaRec(c.mediaId);
+            const odec = driftCorrection({
+              drift: el.currentTime - local,
+              tolerance: tol,
+              playing: this.playing,
+              seekInFlight: !!orec.seeking,
+              msSinceLastCorrection: orec.lastDriftSeekAt ? performance.now() - orec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+              cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+            });
+            if (odec.seek) this.seekEl(orec, c.mediaId, local, odec.kind);
             if (el.playbackRate !== 1) el.playbackRate = 1;
             el.volume = this.overlayAudioVolume(c, t) * this.duckFactor(t);
             if (this.playing && el.paused) void el.play().catch(() => void 0);
@@ -7660,8 +7704,21 @@ var Engine = class _Engine {
               if (md > 0.05) local %= md;
             }
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const vrec = this.ensureMediaRec(c.mediaId);
+            if (c.reverse) {
+              if (Math.abs(el.currentTime - local) > tol)
+                this.seekEl(vrec, c.mediaId, local, "drift");
+            } else {
+              const vdec = driftCorrection({
+                drift: el.currentTime - local,
+                tolerance: tol,
+                playing: this.playing,
+                seekInFlight: !!vrec.seeking,
+                msSinceLastCorrection: vrec.lastDriftSeekAt ? performance.now() - vrec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+                cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+              });
+              if (vdec.seek) this.seekEl(vrec, c.mediaId, local, vdec.kind);
+            }
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
             if (c.reverse) {

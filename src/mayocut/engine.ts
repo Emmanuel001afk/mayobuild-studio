@@ -57,6 +57,8 @@ import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
 import {
   blocksPlayback,
+  driftCorrection,
+  DRIFT_SEEK_COOLDOWN_MS,
   HAVE_ENOUGH_DATA,
   mayPauseElement,
   overlaySharesMainVideo,
@@ -65,6 +67,7 @@ import {
   pushStall,
   seekCost,
   stallCause,
+  type SeekKind,
   type StallCause,
   type StallEntry,
   shouldHardStop,
@@ -452,6 +455,18 @@ interface ElRecord {
    * it). Only a seek-in-flight may block; plain buffering must not.
    */
   seeking?: boolean;
+  /**
+   * Why the seek in flight was issued.
+   *
+   * A "drift" seek is the loop nudging an element back onto the playhead. It
+   * must not hold the transport: the element is already showing the right part
+   * of the clip, so freezing the whole show for it converts a slow decoder into
+   * an unwatchable video. Only a "sync" seek — a cut, a Play, a wrap — marks the
+   * place where the transport genuinely has nowhere to go until the frame lands.
+   */
+  seekKind?: SeekKind;
+  /** performance.now() of the last drift correction, for the cooldown */
+  lastDriftSeekAt?: number;
   /**
    * This element has produced a frame for the current clip, so a later dip in
    * `readyState` is ordinary re-buffering, not "it never loaded". A video that
@@ -1519,7 +1534,7 @@ export class Engine {
    * paused every element, which on several browsers cancels the very seek that
    * would have cleared the condition, and the transport stayed stuck.
    */
-  private seekEl(rec: ElRecord, mediaId: string, to: number) {
+  private seekEl(rec: ElRecord, mediaId: string, to: number, kind: SeekKind = "sync") {
     // Seek the element this record owns: for a broken-video fallback that is
     // the shadow <audio>, and seeking a different element would report success
     // while the audible one stayed put.
@@ -1530,6 +1545,8 @@ export class Engine {
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
+      rec.seekKind = kind;
+      if (kind === "drift") rec.lastDriftSeekAt = performance.now();
       // A small FORWARD jump is nearly free: the element already holds that
       // data. `fastSeek` takes the nearest keyframe instead of decoding
       // precisely, which is the difference between a cut that flows and one
@@ -1553,9 +1570,15 @@ export class Engine {
     rec.seekTimer = window.setTimeout(() => {
       rec.seekTimer = undefined;
       rec.seeking = false;
+      rec.seekKind = undefined;
     }, 600);
     const clear = () => {
+      // Clearing the kind matters as much as clearing the latch: a stale
+      // "drift" left on the record would excuse the NEXT seek — including a
+      // genuine cut — from holding the transport, and the picture would race
+      // ahead of the decoder.
       rec.seeking = false;
+      rec.seekKind = undefined;
       if (rec.seekTimer) {
         window.clearTimeout(rec.seekTimer);
         rec.seekTimer = undefined;
@@ -1611,6 +1634,7 @@ export class Engine {
         blocksPlayback({
           readyState: el.readyState,
           seeking: !!rec.seeking,
+          blocksWhileSeeking: rec.seekKind !== "drift",
           warm: !!rec.warm,
           videoBroken: !!rec.videoBroken,
         })
@@ -1971,6 +1995,7 @@ export class Engine {
       out.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -2013,6 +2038,7 @@ export class Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -2025,6 +2051,7 @@ export class Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -2121,9 +2148,32 @@ export class Engine {
         // costs a decode: correcting a 0.1 s drift every frame keeps the decoder
         // permanently busy, which is what made playback stutter with a second
         // video on screen. A quarter second is invisible; a stutter is not.
+        //
+        // WHICH KIND of seek matters more than the threshold. On a long clip on
+        // a phone the decoder cannot hold real time, so this branch fires
+        // repeatedly — and while a seek was in flight the transport froze for
+        // the whole seek. That is the reported symptom: "preparing video shows
+        // throughout and the video itself barely plays". A correction now runs
+        // underneath the playing picture; only a gross slip (wrong part of the
+        // clip) is allowed to stop the clock.
         const tolerance = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-        if (Math.abs(el.currentTime - local) > tolerance)
-          this.seekEl(rec ?? this.ensureMediaRec(s.clip.mediaId), s.clip.mediaId, local);
+        const decision = driftCorrection({
+          drift: el.currentTime - local,
+          tolerance,
+          playing: this.playing,
+          seekInFlight: !!rec?.seeking,
+          msSinceLastCorrection: rec?.lastDriftSeekAt
+            ? performance.now() - rec.lastDriftSeekAt
+            : Number.POSITIVE_INFINITY,
+          cooldownMs: DRIFT_SEEK_COOLDOWN_MS,
+        });
+        if (decision.seek)
+          this.seekEl(
+            rec ?? this.ensureMediaRec(s.clip.mediaId),
+            s.clip.mediaId,
+            local,
+            decision.kind,
+          );
         // reverse clips advance the element forward, so use the clock rate.
         // Guarded: assigning NaN to playbackRate is a silent no-op in every
         // browser, which leaves the element at the previous clip's rate —
@@ -2170,8 +2220,18 @@ export class Engine {
           } else {
             this.stopBufSource(c.mediaId);
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const orec = this.ensureMediaRec(c.mediaId);
+            const odec = driftCorrection({
+              drift: el.currentTime - local,
+              tolerance: tol,
+              playing: this.playing,
+              seekInFlight: !!orec.seeking,
+              msSinceLastCorrection: orec.lastDriftSeekAt
+                ? performance.now() - orec.lastDriftSeekAt
+                : Number.POSITIVE_INFINITY,
+              cooldownMs: DRIFT_SEEK_COOLDOWN_MS,
+            });
+            if (odec.seek) this.seekEl(orec, c.mediaId, local, odec.kind);
             if (el.playbackRate !== 1) el.playbackRate = 1;
             el.volume = this.overlayAudioVolume(c, t) * this.duckFactor(t);
             if (this.playing && el.paused) void el.play().catch(() => undefined);
@@ -2210,8 +2270,27 @@ export class Engine {
             // uses. `local` comes from overlaySourceTime(), which already
             // mirrors it, so nothing else here changes.
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const vrec = this.ensureMediaRec(c.mediaId);
+            if (c.reverse) {
+              // Frame-stepping IS the mechanism here, so the cooldown must not
+              // throttle it — but it still must not stop the transport, or a
+              // reversing overlay would freeze the whole preview the way the
+              // main track used to.
+              if (Math.abs(el.currentTime - local) > tol)
+                this.seekEl(vrec, c.mediaId, local, "drift");
+            } else {
+              const vdec = driftCorrection({
+                drift: el.currentTime - local,
+                tolerance: tol,
+                playing: this.playing,
+                seekInFlight: !!vrec.seeking,
+                msSinceLastCorrection: vrec.lastDriftSeekAt
+                  ? performance.now() - vrec.lastDriftSeekAt
+                  : Number.POSITIVE_INFINITY,
+                cooldownMs: DRIFT_SEEK_COOLDOWN_MS,
+              });
+              if (vdec.seek) this.seekEl(vrec, c.mediaId, local, vdec.kind);
+            }
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
             if (c.reverse) {

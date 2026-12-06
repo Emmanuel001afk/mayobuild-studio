@@ -1580,6 +1580,76 @@ today and neither fixed yet:
   APK gets a different experience for the same clip. If the report says `refill`
   and the tier is `low`, that is the direction to look.
 
+### A drift correction must never stop the show (Stage 19)
+
+The report that settled it: a **2 min 55 s** video where the badge showed
+throughout and the video itself barely played. Not a flicker — near-continuous.
+And the length of the clip was the clue, not the device.
+
+**The cause.** The play loop corrects drift by seeking an element back onto the
+playhead whenever it is more than 0.3 s off. That is ordinary and necessary. What
+was wrong was the consequence: *any* seek in flight made `blocksPlayback()`
+return true, so the transport froze for the whole seek. On a short clip a phone's
+decoder keeps up and this almost never fires. On a long clip it cannot hold real
+time, drift grows every frame, and the loop starts issuing corrections
+constantly — each one freezing the entire transport. The app was doing it to
+itself, on a schedule set by how far behind the decoder was.
+
+This is why the earlier symptom looked random *and* why it worsened with clip
+length: nothing about it is periodic, it is a feedback loop between decode
+throughput and a rule that treats maintenance as a stop.
+
+**The measurement.** `.diag/sim-freeze-loop.mjs` replays the real control flow
+(frame loop, threshold, 600 ms watchdog, element advancing on the wall clock)
+against a 171 s clip. The ideal decoder is fine; the interesting cases are not:
+
+| Decoder rate | Freezes | Time spent "preparing" | Plays at |
+| ------------ | ------- | ---------------------- | -------- |
+| 1.00×        | 0       | 0%                     | 1.00×    |
+| 0.95×        | 28      | 2.1%                   | 0.98×    |
+| 0.90×        | 56      | 4.2%                   | 0.96×    |
+| 0.85×        | 84      | 6.1%                   | 0.94×    |
+
+Then the decisive comparison — same 0.85× decoder, same 0.3 s threshold, only
+the blocking rule changed:
+
+| Seek cost | Drift seeks freeze the transport | Drift seeks do not |
+| --------- | -------------------------------- | ------------------ |
+| 400 ms    | 84 freezes, 15.8% frozen, 0.84×  | 0 freezes, 0% frozen, **1.00×** |
+| 900 ms    | 84 freezes, 24.1% frozen, 0.76×  | 0 freezes, 0% frozen, **1.00×** |
+
+The non-blocking column issues *more* seeks (407 vs 84) and is still better,
+because they happen underneath a running picture. That is the whole point: the
+cost of a seek is only worth paying when there is somewhere new to go.
+
+**The rule now.** A seek carries a kind.
+
+- `sync` — a cut, Play from zero, a loop wrap, a hard scrub, or a slip so large
+  the wrong part of the clip is on screen. The transport waits; there is nowhere
+  to advance to.
+- `drift` — a mid-clip nudge. The element is already showing the right
+  neighbourhood, so the picture keeps playing and the correction lands
+  underneath.
+
+`driftCorrection()` returns the kind with the decision, so a caller cannot
+accidentally freeze the show for a cheap correction. Two bounds keep the nudging
+from becoming its own problem: no correction while another seek is landing, and
+a **900 ms cooldown** so the decoder is never asked to act faster than it can. A
+slip beyond `DRIFT_RESYNC_SECONDS` (1.5 s) is reclassified as `sync` — at that
+point it is not maintenance, it is showing the wrong scene.
+
+`blocksPlayback()` defaults `blocksWhileSeeking` to **true**. An unknown seek
+should stop the transport rather than race it; only the caller that knows it
+issued a nudge may opt out. `stallCause()` likewise refuses to blame a
+non-blocking seek, so the diagnostic cannot mislabel the next stall.
+
+Twelve mutants were run against this — including restoring the original
+`if (s.seeking) return true`, flipping the default, reporting `drift` as `sync`,
+removing the cooldown, and never recording the kind on the record. All twelve are
+caught. The last one mattered: `seekEl` passing a kind is useless if the record
+never stores it, because every state reader derives its answer from
+`rec.seekKind`, and no runtime policy test can see the omission.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export
