@@ -4064,8 +4064,19 @@ export class Engine {
     }
     const color = c.color ?? "#ffffff";
     // Draw one line with optional letter-tracking, outline and underline.
+    // Horizontal alignment. Left/right align every line to a common edge of the
+    // block, which is the whole point: centred lines are what "center" means,
+    // and until now it was the ONLY thing any setting did — the align buttons
+    // stored a value the renderer never read.
+    const align = c.align ?? "center";
+    const alignOffset = (l: string) => {
+      const w = measure(l);
+      if (align === "left") return -widest / 2;
+      if (align === "right") return widest / 2 - w;
+      return -w / 2;
+    };
     const drawLine = (l: string, yy: number) => {
-      const startX = -measure(l) / 2;
+      const startX = alignOffset(l);
       if (tracking > 0.01 || anim2 === "wave") {
         // manual glyph advance keeps tracking exact on every device, and gives
         // "wave" a per-letter origin to bob around.
@@ -4090,8 +4101,13 @@ export class Engine {
           gi++;
         }
       } else {
-        ctx.fillText(l, 0, yy);
-        if (c.stroke && c.stroke > 0) ctx.strokeText(l, 0, yy);
+        // NOTE: the canvas is in "center" text mode for the rest of this
+        // function, so a line has to be drawn at the CENTRE of where it belongs,
+        // not at its left edge. Drawing at 0 was why every align setting looked
+        // identical: fillText centred the string on the origin either way.
+        const cxLine = alignOffset(l) + measure(l) / 2;
+        ctx.fillText(l, cxLine, yy);
+        if (c.stroke && c.stroke > 0) ctx.strokeText(l, cxLine, yy);
       }
       if (c.underline) {
         const w = measure(l);
@@ -4099,7 +4115,8 @@ export class Engine {
         ctx.save();
         ctx.shadowBlur = 0;
         ctx.globalAlpha = ctx.globalAlpha * 0.95;
-        ctx.fillRect(-w / 2, uy, w, Math.max(1.5, px * 0.06));
+        // the underline sits under the LINE, so it follows the line's edge
+        ctx.fillRect(alignOffset(l), uy, w, Math.max(1.5, px * 0.06));
         ctx.restore();
       }
     };

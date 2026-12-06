@@ -65,15 +65,7 @@ import {
 
 /** Every asset category CapCut's desktop library ships with. */
 export type LibraryTab =
-  | "media"
-  | "audio"
-  | "text"
-  | "stickers"
-  | "effects"
-  | "transitions"
-  | "filters"
-  | "adjust"
-  | "captions";
+  "media" | "audio" | "text" | "stickers" | "effects" | "transitions" | "filters" | "captions";
 
 const TABS: { id: LibraryTab; label: string; icon: typeof Film }[] = [
   { id: "media", label: "Media", icon: Film },
@@ -83,7 +75,6 @@ const TABS: { id: LibraryTab; label: string; icon: typeof Film }[] = [
   { id: "effects", label: "Effects", icon: Aperture },
   { id: "transitions", label: "Transitions", icon: Spline },
   { id: "filters", label: "Filters", icon: Palette },
-  { id: "adjust", label: "Adjust", icon: Wand2 },
   { id: "captions", label: "Captions", icon: Captions },
 ];
 
@@ -338,8 +329,10 @@ export function Library({
         })}
       </div>
 
-      {/* panel body */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {/* Panel body. This is the ONLY scrolling region in the library, on
+          desktop and in the phone drawer alike — the drawer must not wrap it in
+          a second scroller, or a long tab becomes hard to reach on touch. */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 space-y-2">
         {/* ---------------------------------------------------------- MEDIA */}
         {tab === "media" && (
           <>
@@ -744,24 +737,6 @@ export function Library({
                 Fine-tune in Adjust →
               </button>
             )}
-          </>
-        )}
-
-        {/* --------------------------------------------------------- ADJUST */}
-        {tab === "adjust" && (
-          <>
-            <div className="text-[10px] text-muted-foreground leading-snug">
-              Brightness, contrast, saturation, hue, temperature, tint, fade, sharpen, vignette and
-              split-tone live in the inspector so you can watch the picture while you drag.
-            </div>
-            {!mainClip && hint}
-            <button
-              className="mb-btn w-full h-8 text-[11px]"
-              onClick={onSwitchToAdjust}
-              disabled={!mainClip}
-            >
-              <Wand2 className="h-3.5 w-3.5" /> Open adjust controls
-            </button>
           </>
         )}
 
