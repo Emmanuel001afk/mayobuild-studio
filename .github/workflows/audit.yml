@@ -22,6 +22,7 @@ on:
       - "scripts/smoke-*.mjs"
       - "scripts/pixel-render.mjs"
       - "scripts/effect-budget.mjs"
+      - "scripts/parity-check.mjs"
       - "desktop/native-export.cjs"
       - "desktop/shell-port.cjs"
       - "desktop/main.cjs"
@@ -64,6 +65,14 @@ jobs:
 
       - name: Rebuild pure-logic bundles, then audit
         run: node scripts/audit-build.mjs
+
+      # The .exe and the .apk are one artifact (app-shell-dist) in two packages,
+      # so they cannot drift. The website is a whole different bundler, so the
+      # editor CAN drift out of it silently. This builds both pipelines and
+      # asserts every src/mayocut module is in both — an undeclared divergence
+      # fails here instead of shipping a website that is a different product.
+      - name: Editor parity (shell .exe/.apk vs website)
+        run: node scripts/parity-check.mjs
 
       # Real encoded footage, not synthetic canvases. Runs in plain node: the
       # container is parsed directly, so this needs no browser.
