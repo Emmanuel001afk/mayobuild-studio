@@ -99,9 +99,19 @@ export function scoreDevice(env: DeviceEnv): DeviceProfile {
 
   score += env.webgl === 2 ? 1 : env.webgl === 1 ? 0.5 : 0;
 
-  if (env.platform === "windows" || env.platform === "macos" || env.platform === "linux")
-    score += 0.5;
-  if (env.crossOriginIsolated) score += 0.5;
+  // Deliberately NO platform bonus and NO cross-origin-isolation bonus.
+  //
+  // There used to be two "+0.5" awards here: one for running on
+  // windows/macos/linux, and one for crossOriginIsolated. Both made the SAME
+  // hardware get a different app depending on which build it ran — a 4-core
+  // 8 GB machine scored 5.5 (medium) on the desktop shell, 5.5 on the isolated
+  // website but 5.0 on Android. "Same efficiency across devices" means the tier
+  // must be a function of the machine, not of the packaging.
+  //
+  // Isolation is still recorded on the profile (it gates multi-threaded wasm),
+  // but it cannot be worth score here while only one of the three builds can
+  // obtain it — see the parity notes in MAYOCUT.md. If COOP/COEP is ever served
+  // by all three, award it for all three at once, not for the one that has it.
 
   const tier: DeviceTier = score >= 6 ? "high" : score >= 3.5 ? "medium" : "low";
 

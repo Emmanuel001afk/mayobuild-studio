@@ -1817,6 +1817,68 @@ budget set exactly at the limit lets a doubling regression pass. It runs in CI
 beside the pixel tests. Its own mutants (reinstating the per-pixel `sin`, the
 double `edge()`, the full-frame saturate, the full-res blur) are all caught.
 
+### The .exe, the .apk and the website are not three apps (Stage 23)
+
+The question was whether what ships in the `.exe` is what ships in the `.apk` and
+on the website — and whether the same device gets the same efficiency out of all
+three. It was answered by building all of them and comparing, not by reading the
+config.
+
+**The .exe and the .apk are the same bundle, byte for byte.** Both are produced
+from one command, `npm run build:shell`, into one folder, `app-shell-dist`:
+
+- `dist:win` → `build:shell` → electron-builder `extraResources` → `resources/app-shell-dist`
+- `dist:android` → `build:shell` → `cap sync` (`webDir: "app-shell-dist"`) →
+  `android/app/src/main/assets/public`
+
+Running `cap sync android` and diffing the result against `app-shell-dist` reports
+**no differing files** — 31 identical files, plus Capacitor's own
+`cordova.js`/`cordova_plugins.js`. There is no second copy of the app to drift.
+
+**The website is a genuinely different pipeline**, and that is the real risk:
+`npm run build` uses the root `vite.config.ts` (TanStack Start + nitro), not
+`shell/vite.config.mts` (plain Vite). So the question is whether the editor
+*source* actually lands in both bundles. Measured with a module collector
+attached to each pipeline (`scripts/parity-check.mjs`), **all 46 `src/mayocut`
+modules are compiled by both**. The editor is the same code in all three builds.
+
+The divergences that remain are deliberate, and each is now pinned by the parity
+check so it cannot grow silently:
+
+| divergence | why it is intentional |
+| --- | --- |
+| `nativeExport` (ffmpeg MP4) exists **only in the .exe** | it needs the Electron preload bridge and a bundled ffmpeg binary; the APK and the website fall back to the in-browser WebCodecs encoder |
+| `*.server.*` and TanStack Start virtual modules **throw** in the shells | there is no server in an offline app; those throw a clear error instead of pretending to work |
+| web-only routes (`/admin`, `/auth`, `/console`, …) | account and admin surfaces have no meaning inside the installed app |
+| shell-only `src/routes/api/*` | the shell keeps local endpoints where the website's routes are served by nitro |
+
+**The efficiency half was not equal, and it was fixed.** `scoreDevice` was
+awarding two bonuses that had nothing to do with the machine:
+
+- **+0.5 for `platform === windows|macos|linux`** — a brand bonus.
+- **+0.5 for `crossOriginIsolated`** — and only the website can have it, because
+  `vercel.json` sends `COOP: same-origin` / `COEP: require-corp` while
+  `desktop/main.cjs` sends neither.
+
+Together that meant the *same* 4-core / 8 GB machine scored 5.5 as "medium" in
+the `.exe` and the website but 5.0 in the `.apk`, and could cross the 6.0 line into
+"high" (1920 preview, 60 fps export, 4K) purely by being opened on a desktop. The
+same phone and the same laptop were not the same app. Both bonuses are gone;
+isolation is still *recorded* on the profile, just not scored, because it is not
+something all three builds can obtain. Two audit cases now lock this in: one
+asserts equal hardware scores identically as `.exe`, `.apk` and website; the other
+sweeps all six platform labels × isolation and requires an identical tier.
+
+`scripts/parity-check.mjs` runs in CI beside the effect budget. Its mutant test
+(a probe module only the shell's entry reaches) fails the check with the exact
+file name — a silent divergence is now a red build.
+
+**One honest gap remains.** The website is cross-origin isolated and the shells
+are not. Nothing in the editor currently uses `SharedArrayBuffer` or multi-threaded
+wasm (`background.ts` sets `numThreads = 1` explicitly), so no feature is faster
+on one build today — but if that changes, the website would pull ahead unless
+COOP/COEP is served by the desktop server too.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

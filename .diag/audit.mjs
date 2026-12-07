@@ -1066,6 +1066,42 @@ await t('score: unknown RAM (Safari) stays neutral, not penalized', () => {
 await t('score: monotonic — stronger env never scores lower', () => {
   assert.ok(high.score > med.score && med.score > low.score, `${high.score} / ${med.score} / ${low.score}`);
 });
+await t('score: the SAME hardware scores the same in the .exe, the .apk and the website', () => {
+  // One physical machine, three packagings. Only the platform label and the
+  // availability of cross-origin isolation may differ — the tier, the preview
+  // cap and the feature gates must not. This is the "same efficiency across
+  // devices" contract: capability decides the profile, never the build.
+  const hw = { cores: 4, memoryGB: 8, webgl: 2, gpu: "Adreno 740" };
+  const exe = DV.scoreDevice({ ...hw, platform: "windows", crossOriginIsolated: true });
+  const apk = DV.scoreDevice({ ...hw, platform: "android", crossOriginIsolated: false });
+  const web = DV.scoreDevice({ ...hw, platform: "web", crossOriginIsolated: true });
+  for (const [name, p] of [["exe", exe], ["apk", apk], ["web", web]]) {
+    assert.equal(p.tier, "medium", `${name} tier (score ${p.score})`);
+    assert.equal(p.limits.previewMaxSide, 1280, `${name} previewMaxSide`);
+    assert.equal(p.limits.exportMaxScale, 2, `${name} exportMaxScale`);
+    assert.equal(p.limits.maxExportFps, 30, `${name} maxExportFps`);
+    for (const f of ["tts", "denoise", "ai", "captions"])
+      assert.equal(p.limits.features[f].ok, true, `${name}/${f}`);
+  }
+  assert.equal(exe.score, apk.score, "desktop and phone score identically on equal hardware");
+  assert.equal(exe.tier, apk.tier);
+});
+await t('score: platform and isolation never move the tier (no brand bonus)', () => {
+  // Sweep every platform label at a fixed, mid-range spec. A brand bonus would
+  // show up here as one platform landing on a different tier.
+  const hw = { cores: 4, memoryGB: 4, webgl: 2, gpu: "iGPU" };
+  const base = DV.scoreDevice({ ...hw, platform: "web", crossOriginIsolated: false });
+  for (const platform of ["android", "ios", "windows", "macos", "linux", "web"]) {
+    for (const isolated of [false, true]) {
+      const p = DV.scoreDevice({ ...hw, platform, crossOriginIsolated: isolated });
+      assert.equal(p.tier, base.tier, `${platform}/${isolated} tier`);
+      assert.equal(p.score, base.score, `${platform}/${isolated} score`);
+    }
+  }
+  // Isolation is still REPORTED, just not scored.
+  const iso = DV.scoreDevice({ ...hw, platform: "web", crossOriginIsolated: true });
+  assert.equal(iso.crossOriginIsolated, true, "isolation still recorded on the profile");
+});
 await t('previewCapFor: caps buffer per profile (9:16 1080x1920)', () => {
   assert.equal(DV.previewCapFor(high, 1080, 1920), 1);
   assert.ok(Math.abs(DV.previewCapFor(med, 1080, 1920) - 0.667) < 1e-3, DV.previewCapFor(med, 1080, 1920));
