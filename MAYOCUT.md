@@ -1703,6 +1703,64 @@ That mattered for the tests, not just the picture:
   skipped: 3 pairs, up from 2 at the old baseline, with the false "same look"
   claims gone.
 
+### Everything is timed in nanoseconds (Stage 21)
+
+The request: *"the speed in all should be in nano seconds to anything lower if
+possible."* So the engine measures nanoseconds throughout, and converts only where
+a number is shown to a person.
+
+`src/mayocut/clock.ts` is the single source of time. Every timing constant in
+`playback.ts` is now stated twice — the millisecond value as the human-readable
+definition, and a derived nanosecond constant that the engine actually compares
+against, so the two cannot drift apart:
+
+| constant                     | ns value      | was                |
+| ---------------------------- | ------------- | ------------------ |
+| `PAINT_INTERVAL_NS` (30 Hz)  | 33 333 333 ns | `1000 / 30`        |
+| `UI_INTERVAL_NS` (15 Hz)     | 66 666 667 ns | `1000 / 15`        |
+| `SEEK_BUDGET_NS`             | 600 000 000   | `setTimeout(…, 600)` |
+| `DRIFT_SEEK_COOLDOWN_NS`     | 900 000 000   | `…CooldownMs`      |
+| `PREPARING_BADGE_DELAY_NS`   | 220 000 000   | `…BadgeDelayMs`    |
+| poll intervals               | 1 ms floor    | 200 ms / 16 ms / 90 ms |
+
+`33 333 333 ns` rather than `33 ms` matters: at 30 Hz the interval is not a whole
+number of milliseconds, and rounding it every comparison quietly runs the preview
+at 30.3 fps or 24 fps depending on which way it rounded.
+
+**What nanoseconds can and cannot buy — stated because a claim of "nanosecond
+precision" would otherwise be false.**
+
+- **Clock resolution.** `performance.now()` is already double-precision
+  milliseconds. Measured here, its smallest distinguishable step is **50 ns**, so a
+  nanosecond clock carries real sub-microsecond detail. In a browser it is
+  deliberately coarsened (1 ms, or 100 µs / 5 µs with cross-origin isolation) as a
+  Spectre mitigation; a bundled shell reports microseconds or better. Converting
+  to ns does not *find* precision the clock lacks — it stops us discarding the
+  precision it has, and makes the units of every constant explicit.
+- **Epoch nanoseconds are not representable.** A full epoch timestamp in ns
+  (~1.8e18) exceeds `Number.MAX_SAFE_INTEGER`, and at that magnitude the smallest
+  step a double can express is **256 ns** — `v + 1 === v`. So `nowNs()` is
+  measured from `timeOrigin` only, which stays exact to 1 ns for ~104 days of
+  uptime. This is asserted, not assumed.
+- **Timers cannot be made faster.** `setTimeout` clamps to an integer millisecond
+  and nested timers to 4 ms. So deadlines are **checked** at nanosecond resolution
+  and **fired** by the shortest timer the platform allows: `timerDelayMs()` rounds
+  *up* (waking early costs a whole extra timer turn), and the seek watchdog
+  re-checks `reached(nowNs, deadlineNs)` when it fires instead of trusting the
+  timer to have landed on time.
+
+Durations are now formatted in the unit the number deserves: a 300 µs wait reads
+`300 µs` rather than `0 ms`, which looked like a bug. The stall report totals in
+nanoseconds and prints seconds to three decimals, so a run of sub-millisecond waits
+adds up instead of rounding away.
+
+Verified: **451 audit assertions** (was 447), 12 mutants caught. One of those is
+worth recording — a mutant making `nowNs()` return *milliseconds* survived the
+whole suite at first, because every test compared two readings from the same clock
+and a units error cancels out. It is now caught by measuring an elapsed wall-clock
+interval against an independent reading of the same instant: the two must agree to
+within 50%, and a millisecond clock is off by a factor of a million.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

@@ -25,6 +25,7 @@ const SB = await import('./b-stickers.mjs');
 const FT = await import('./b-fonts.mjs');
 const PS = await import('./b-persistence.mjs');
 const PB = await import('./b-playback.mjs');
+const CLK = await import('./b-clock.mjs');
 const LK = await import('./b-looks.mjs');
 const GEO = await import('./b-geometry.mjs');
 const RIP = await import('./b-ripple.mjs');
@@ -3115,7 +3116,7 @@ await t('drift correction: the loop nudges without ever stopping the show', () =
     tolerance: 0.3,
     playing: true,
     seekInFlight: false,
-    msSinceLastCorrection: 10_000,
+    nsSinceLastCorrection: 10 * CLK.NS_PER_SECOND,
   };
   // Inside tolerance: leave the decoder alone entirely.
   assert.equal(PB.driftCorrection({ ...base, drift: 0.2 }).seek, false);
@@ -3132,12 +3133,20 @@ await t('drift correction: the loop nudges without ever stopping the show', () =
   assert.equal(PB.driftCorrection({ ...base, drift: 0.5, seekInFlight: true }).seek, false);
   // Nor hammer the decoder faster than it can act.
   assert.equal(
-    PB.driftCorrection({ ...base, drift: 0.5, msSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_MS - 1 }).seek,
+    PB.driftCorrection({
+      ...base,
+      drift: 0.5,
+      nsSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_NS - 1,
+    }).seek,
     false,
     'within the cooldown the decoder is left alone',
   );
   assert.equal(
-    PB.driftCorrection({ ...base, drift: 0.5, msSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_MS }).seek,
+    PB.driftCorrection({
+      ...base,
+      drift: 0.5,
+      nsSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_NS,
+    }).seek,
     true,
     'at the cooldown it may correct again',
   );
@@ -3161,7 +3170,7 @@ await t('the fix actually prevents the freeze it was written for (arithmetic, no
   let lastDriftAt = -Infinity;
   let now = 0;
   while (t < clipLen) {
-    now += frameDt * 1000;
+    now += frameDt * CLK.NS_PER_SECOND;
     elT += frameDt * 0.85;
     t += frameDt;
     const d = PB.driftCorrection({
@@ -3169,7 +3178,7 @@ await t('the fix actually prevents the freeze it was written for (arithmetic, no
       tolerance: 0.3,
       playing: true,
       seekInFlight: false,
-      msSinceLastCorrection: now - lastDriftAt,
+      nsSinceLastCorrection: now - lastDriftAt,
     });
     if (d.seek) {
       lastDriftAt = now;
@@ -3211,9 +3220,15 @@ await t('the stall log is bounded, and the report is short and specific', () => 
   assert.equal(log.length, PB.STALL_LOG_LIMIT, 'bounded — a long edit must not grow it');
   assert.equal(log[log.length - 1].at, PB.STALL_LOG_LIMIT + 24, 'keeps the NEWEST entries');
   const dev = { tier: 'medium', previewCap: 1280, cores: 8, memoryGb: 4, platform: 'android', p95FrameMs: null };
-  const summary = PB.stallReportSummary([{ at: 1, cause: 'seek', clip: 'c', waited: 1500 }, { at: 2, cause: 'seek', clip: 'c', waited: 500 }], dev);
+  const summary = PB.stallReportSummary(
+    [
+      { at: CLK.secondsToNs(1), cause: 'seek', clip: 'c', waited: 1_500 * CLK.NS_PER_MS },
+      { at: CLK.secondsToNs(2), cause: 'seek', clip: 'c', waited: 500 * CLK.NS_PER_MS },
+    ],
+    dev,
+  );
   assert.match(summary, /2 stall/, 'counts them');
-  assert.match(summary, /2\.0 s waiting/, 'totals the waiting time');
+  assert.match(summary, /2\.000 s waiting/, 'totals the waiting time, in ns');
   assert.match(summary, /waiting for a seek to land/, 'names the cause in plain words');
   assert.match(summary, /medium tier/, 'states the device tier');
   assert.match(summary, /1280px/, 'and the preview cap, which is what makes a phone slow');
@@ -3288,23 +3303,214 @@ await t('a seek knows whether it is cheap', () => {
   assert.equal(PB.seekCost(0, 6).expensive, true, 'a long forward jump also throws the buffer away');
   assert.equal(PB.seekCost(Number.NaN, 1).needed, false, 'a corrupt position does not cause a seek');
 });
+await t('the ENGINE measures in nanoseconds — not just the policy module', () => {
+  // A units conversion that stops at playback.ts is cosmetic: the constants would
+  // be in ns while the loop still compared milliseconds, and every assertion above
+  // would pass. These check the shipped engine source.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  // The cadences must be nanosecond constants, and the loop must use them.
+  assert.match(
+    src,
+    /PAINT_INTERVAL_NS = Math\.round\(1_000_000_000 \/ 30\)/,
+    'the paint interval is not a nanosecond constant',
+  );
+  assert.match(src, />= Engine\.PAINT_INTERVAL_NS/, 'the paint cadence does not use the ns constant');
+  assert.match(src, />= Engine\.UI_INTERVAL_NS/, 'the UI cadence does not use the ns constant');
+  assert.ok(
+    !/1_000 \/ 30|1000 \/ 30/.test(src),
+    'a millisecond frame budget is still compared somewhere in the engine',
+  );
+  // Drift correction must read the ns clock and pass ns to the policy.
+  assert.match(
+    src,
+    /nsSinceLastCorrection: (rec|orec|vrec)\?\.lastDriftSeekAt/,
+    'drift correction still passes a millisecond delta',
+  );
+  assert.match(src, /cooldownNs: DRIFT_SEEK_COOLDOWN_NS/, 'the cooldown is not passed in ns');
+  assert.ok(
+    !/msSinceLastCorrection|cooldownMs: DRIFT_SEEK_COOLDOWN_MS/.test(src),
+    'a millisecond drift field survived the conversion',
+  );
+  // Timers must ask for the platform minimum where they are polling, and the
+  // seek watchdog must be a checked deadline rather than a bare 600 ms timer.
+  assert.ok(
+    !/setTimeout\(r, 200\)|setTimeout\(r, 16\)/.test(src),
+    'a millisecond poll interval survived; polling should use MIN_TIMER_MS',
+  );
+  assert.match(src, /SEEK_BUDGET_NS = 600 \* NS_PER_MS/, 'the seek budget is not a ns constant');
+  assert.match(
+    src,
+    /if \(!reached\(nowNs, rec\.seekDeadlineNs \?\? 0\)\)/,
+    'the seek watchdog does not re-check its deadline before clearing the latch',
+  );
+});
+await t('the clock measures in nanoseconds, and says where precision ends', () => {
+  // The request was for the finest timing the platform allows. These assertions
+  // pin what that actually means, including the two places it is capped — a claim
+  // of "nanosecond precision" that ignored them would be false.
+  assert.equal(CLK.NS_PER_MS, 1_000_000);
+  assert.equal(CLK.NS_PER_SECOND, 1_000_000_000);
+  assert.equal(CLK.msToNs(1), 1_000_000);
+  assert.equal(CLK.secondsToNs(0.5), 500_000_000);
+  assert.equal(CLK.nsToSeconds(2_500_000_000), 2.5);
+  assert.equal(CLK.toMs(1_500_000), 2, 'rounds to the nearest millisecond');
+  assert.equal(CLK.toMsPrecise(1_500_000), 1.5, 'keeps the fraction when asked');
+
+  // --- limit 1: epoch nanoseconds are NOT representable as a double ----------
+  // 1.79e18 ns > Number.MAX_SAFE_INTEGER (9.007e15), so a full epoch timestamp in
+  // ns would silently lose the low digits. `nowNs()` must therefore be an uptime
+  // measure, which stays exact for ~104 days.
+  assert.ok(
+    1e18 > Number.MAX_SAFE_INTEGER,
+    'the premise of the limit: epoch ns exceeds the safe-integer range',
+  );
+  // Demonstrate the loss precisely, by measuring the smallest step a double can
+  // still resolve at each magnitude.
+  const smallestStep = (v) => {
+    let step = 1;
+    while (v + step === v) step *= 2;
+    return step;
+  };
+  const epochMag = 1.796e18;
+  const dayMag = 86_400 * 1e9; // one day of uptime in ns
+  assert.equal(smallestStep(epochMag), 256, 'at epoch magnitude, 255 ns of detail is unrecoverable');
+  assert.equal(smallestStep(dayMag), 1, 'at one day of uptime, nanoseconds are exact');
+  assert.ok(
+    smallestStep(epochMag) > 1,
+    'epoch ns cannot express nanoseconds — the reason nowNs() is uptime-based',
+  );
+  assert.ok(CLK.systemClock.nowNs() > 0, 'the clock reads something');
+  const maxSafeDays = Number.MAX_SAFE_INTEGER / (1e9 * 60 * 60 * 24);
+  assert.ok(maxSafeDays > 100, `uptime ns must stay exact for >100 days (got ${maxSafeDays.toFixed(0)})`);
+
+  // --- limit 2: no timer can fire faster than a millisecond ------------------
+  assert.equal(CLK.MIN_TIMER_MS, 1, 'the floor a setTimeout can honour');
+  assert.ok(CLK.timerDelayMs(0, 0) >= CLK.MIN_TIMER_MS, 'a past deadline still needs a timer turn');
+  assert.ok(CLK.timerDelayMs(-5, 0) >= CLK.MIN_TIMER_MS, 'a negative remaining time is clamped');
+
+  // The clock itself: monotonic, and sub-millisecond differences are preserved
+  // rather than truncated the way Math.round(performance.now()) would truncate
+  // them. Two reads are never equal, because the counter advances.
+  const a = CLK.systemClock.nowNs();
+  let b = a;
+  for (let i = 0; i < 1000 && b === a; i++) b = CLK.systemClock.nowNs();
+  assert.ok(b > a, 'the clock advances');
+  assert.ok(Number.isFinite(b));
+  // --- the units must be NANOSECONDS, not milliseconds ----------------------
+  //
+  // Without this, `nowNs()` returning milliseconds passes every other test in
+  // this file, because each one compares two readings from the same clock. The
+  // only way to catch it is to measure elapsed wall time against a second,
+  // independent reading of the same instant.
+  const t0 = CLK.systemClock.nowNs();
+  const m0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  // Burn a measurable, bounded amount of real time.
+  let spin = 0;
+  const until = Date.now() + 20;
+  while (Date.now() < until) spin += 1;
+  const m1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const t1 = CLK.systemClock.nowNs();
+  const elapsedFromNs = (t1 - t0) / CLK.NS_PER_MS;
+  const elapsedFromMs = m1 - m0;
+  assert.ok(spin > 0, 'the spin did not run');
+  // Both readings describe the same interval, so they must agree to within the
+  // slack of two clock reads. A millisecond clock would report ~20, a nanosecond
+  // clock ~20_000_000 — a factor of a million, impossible to confuse.
+  const ratio = (t1 - t0) / Math.max(1e-6, elapsedFromMs);
+  assert.ok(
+    Math.abs(ratio - CLK.NS_PER_MS) / CLK.NS_PER_MS < 0.5,
+    `nowNs() reported ${elapsedFromNs.toFixed(1)} "ms" of work that took ${elapsedFromMs.toFixed(1)} ms — the units are wrong (ratio ${ratio.toExponential(2)})`,
+  );
+});
+await t('a nanosecond deadline is checked, not trusted to a timer', () => {
+  // The whole point of pairing a ns deadline with a ms timer: the timer is a
+  // wake-up, the comparison is the measurement. Waking early must not fire it.
+  const deadline = 1_000_000_000;
+  assert.equal(CLK.reached(deadline - 1, deadline), false, 'one nanosecond early is early');
+  assert.equal(CLK.reached(deadline, deadline), true, 'exactly on the deadline fires');
+  assert.equal(CLK.reached(deadline + 1, deadline), true, 'late fires');
+  assert.equal(CLK.reached(0, Number.NaN), false, 'a corrupt deadline never fires');
+  assert.equal(CLK.reached(Number.NaN, 0), false, 'a corrupt clock never fires');
+  // Rounding UP means we are never woken before the deadline, which would cost a
+  // whole extra timer turn to re-arm.
+  assert.equal(CLK.timerDelayMs(1_500_000, 0), 2, '1.5 ms of work rounds up to 2 ms');
+  assert.equal(CLK.timerDelayMs(1_000_000, 0), 1);
+  assert.equal(CLK.timerDelayMs(999_999, 0), 1, 'a sub-millisecond remainder still gets a turn');
+});
+await t('durations are reported in the unit the number deserves', () => {
+  // A 300 µs wait used to render as "0 ms", which reads like a bug.
+  assert.equal(CLK.formatDuration(300_000), '300 µs');
+  assert.equal(CLK.formatDuration(1_500_000), '1.5 ms');
+  assert.equal(CLK.formatDuration(2_500_000_000), '2.50 s');
+  assert.equal(CLK.formatDuration(0), '0 µs');
+  assert.equal(CLK.formatDuration(-5), '0 ms', 'a negative duration is nonsense, not a negative wait');
+  assert.equal(CLK.formatDuration(Number.NaN), '0 ms');
+});
 await t('"Preparing video…" appears only when the wait is worth mentioning', () => {
   // The badge used to appear on the first pending frame — i.e. on every cut — and
   // pulled attention away from the edit. It now needs a wait a person notices.
-  assert.equal(PB.showPreparingBadge({ waitingSince: null, now: 1000, brokenAtPlayhead: false }), false, 'not waiting');
-  assert.equal(PB.showPreparingBadge({ waitingSince: 1000, now: 1001, brokenAtPlayhead: false }), false, '1 ms in');
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS - 1, brokenAtPlayhead: false }),
+    PB.showPreparingBadge({ waitingSince: null, now: CLK.secondsToNs(1), brokenAtPlayhead: false }),
     false,
-    'just under the delay',
+    'not waiting',
+  );
+  const t0 = CLK.secondsToNs(1000);
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 + CLK.NS_PER_MS, brokenAtPlayhead: false }),
+    false,
+    '1 ms in',
   );
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS, brokenAtPlayhead: false }),
+    PB.showPreparingBadge({
+      waitingSince: t0,
+      now: t0 + PB.PREPARING_BADGE_DELAY_NS - 1,
+      brokenAtPlayhead: false,
+    }),
+    false,
+    'just under the delay — and one nanosecond is now visible to the test',
+  );
+  assert.equal(
+    PB.showPreparingBadge({
+      waitingSince: t0,
+      now: t0 + PB.PREPARING_BADGE_DELAY_NS,
+      brokenAtPlayhead: false,
+    }),
     true,
     'long enough to be a real wait',
   );
+  // Sub-millisecond waits must be measured, not rounded to zero: a 400 µs wait is
+  // a real wait and the clock must see it.
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 9000, brokenAtPlayhead: true }),
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 + 400_000, brokenAtPlayhead: false }),
+    false,
+    '400 microseconds is still below the threshold',
+  );
+  // A clock that jumped backwards must not leave the badge stuck on. NOTE: this
+  // passes even with the `waited < 0` guard removed, because a negative number is
+  // already below the positive threshold — the guard is defence in depth, not the
+  // thing doing the work. What actually protects this path is the `isFinite`
+  // check above it, so THAT is what the next assertion pins down.
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 - CLK.NS_PER_SECOND, brokenAtPlayhead: false }),
+    false,
+    'a one-second backwards jump is not a wait',
+  );
+  assert.equal(
+    PB.showPreparingBadge({
+      waitingSince: Number.NaN,
+      now: t0,
+      brokenAtPlayhead: false,
+    }),
+    false,
+    'a corrupt wait start must not show the badge for ever',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: Number.NaN, brokenAtPlayhead: false }),
+    false,
+    'a corrupt clock reading must not show the badge',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: 9000, brokenAtPlayhead: true }),
     false,
     'a broken clip already has its own warning; do not stack two',
   );

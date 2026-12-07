@@ -5608,6 +5608,31 @@ function buildAudioFx(ctx, id, opts = {}) {
   return { input: inputGain, output: out, rate: recipe.rate, nodes };
 }
 
+// src/mayocut/clock.ts
+var NS_PER_MS = 1e6;
+var MIN_TIMER_MS = 1;
+var systemClock = {
+  nowNs() {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now() * NS_PER_MS;
+    }
+    return Date.now() * NS_PER_MS;
+  }
+};
+function toMs(ns) {
+  return Math.round(ns / NS_PER_MS);
+}
+function timerDelayMs(deadlineNs, nowNs) {
+  const remainingNs = deadlineNs - nowNs;
+  if (!Number.isFinite(remainingNs)) return MIN_TIMER_MS;
+  if (remainingNs <= 0) return MIN_TIMER_MS;
+  return Math.max(MIN_TIMER_MS, Math.ceil(remainingNs / NS_PER_MS));
+}
+function reached(nowNs, deadlineNs) {
+  if (!Number.isFinite(nowNs) || !Number.isFinite(deadlineNs)) return false;
+  return nowNs >= deadlineNs;
+}
+
 // src/mayocut/hsl.ts
 var HSL_BANDS = [
   { id: "red", name: "Red", center: 0, swatch: "#ef4444" },
@@ -5732,6 +5757,7 @@ function blocksPlayback(s) {
   return !s.warm;
 }
 var DRIFT_SEEK_COOLDOWN_MS = 900;
+var DRIFT_SEEK_COOLDOWN_NS = DRIFT_SEEK_COOLDOWN_MS * NS_PER_MS;
 var DRIFT_RESYNC_SECONDS = 1.5;
 function driftCorrection(input) {
   const none = { seek: false, kind: "drift" };
@@ -5741,8 +5767,8 @@ function driftCorrection(input) {
   if (abs > DRIFT_RESYNC_SECONDS) return { seek: true, kind: "sync" };
   if (!input.playing) return { seek: true, kind: "sync" };
   if (input.seekInFlight) return none;
-  const cooldown = input.cooldownMs ?? DRIFT_SEEK_COOLDOWN_MS;
-  const since = Number.isFinite(input.msSinceLastCorrection) ? input.msSinceLastCorrection : Number.POSITIVE_INFINITY;
+  const cooldown = input.cooldownNs ?? DRIFT_SEEK_COOLDOWN_NS;
+  const since = Number.isFinite(input.nsSinceLastCorrection) ? input.nsSinceLastCorrection : Number.POSITIVE_INFINITY;
   if (since < cooldown) return none;
   return { seek: true, kind: "drift" };
 }
@@ -5799,6 +5825,8 @@ function mayPauseElement(input) {
   if (warm.has(input.mediaId)) return false;
   return true;
 }
+var PREPARING_BADGE_DELAY_MS = 220;
+var PREPARING_BADGE_DELAY_NS = PREPARING_BADGE_DELAY_MS * NS_PER_MS;
 function seekCost(from, to, tolerance = 0.3) {
   if (!Number.isFinite(from) || !Number.isFinite(to))
     return { forward: false, expensive: true, needed: false };
@@ -6483,6 +6511,29 @@ var Engine = class _Engine {
   vigCols = new Float64Array(0);
   vhsPattern = null;
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  /**
+   * Composite cadence, in NANOSECONDS.
+   *
+   * The loop is driven by requestAnimationFrame (the display's own rate); this
+   * only decides whether THIS frame is painted or skipped. Expressed in ns so it
+   * lines up with `nowNs()` and with every other timing value in the engine, and
+   * so the fractional sub-millisecond remainder is not rounded away on every
+   * comparison — at 30 Hz the interval is 33_333_333 ns, not 33 ms.
+   */
+  static PAINT_INTERVAL_NS = Math.round(1e9 / 30);
+  /** React's timeline state at 15 Hz: frequent enough to look live, slow enough
+   *  not to re-render the editor on every painted frame. */
+  static UI_INTERVAL_NS = Math.round(1e9 / 15);
+  /**
+   * How long a seek may be considered in flight before the loop stops trusting
+   * the `seeked` event.
+   *
+   * A browser that never fires `seeked` must not wedge the loop. Previously 600
+   * ms; a seek on a phone is a decode, and the measured cost of one on a long
+   * file is 0.3-1.4 s, so the budget is now stated in nanoseconds and checked
+   * against the clock rather than being an opaque timer.
+   */
+  static SEEK_BUDGET_NS = 600 * NS_PER_MS;
   fxCanvas = null;
   /**
    * Luma plane for the pixel-effect pass, with a one-pixel border.
@@ -6501,7 +6552,8 @@ var Engine = class _Engine {
    */
   warmSet = /* @__PURE__ */ new Set();
   /** Set when the engine was created, so stall times read as "3.2 s in". */
-  createdAt = performance.now();
+  /** Nanoseconds since the engine was created; the origin for every stall time. */
+  createdAtNs = systemClock.nowNs();
   /** The wait in progress, and a bounded log of finished ones. */
   stallOpen = null;
   stallLog = [];
@@ -7108,7 +7160,7 @@ var Engine = class _Engine {
     try {
       rec.seeking = true;
       rec.seekKind = kind;
-      if (kind === "drift") rec.lastDriftSeekAt = performance.now();
+      if (kind === "drift") rec.lastDriftSeekAt = systemClock.nowNs();
       const cost = seekCost(el.currentTime, target);
       const fast = el;
       if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
@@ -7121,11 +7173,22 @@ var Engine = class _Engine {
       return;
     }
     if (rec.seekTimer) window.clearTimeout(rec.seekTimer);
-    rec.seekTimer = window.setTimeout(() => {
+    rec.seekDeadlineNs = systemClock.nowNs() + _Engine.SEEK_BUDGET_NS;
+    const onSeekBudget = () => {
+      const nowNs = systemClock.nowNs();
+      if (!reached(nowNs, rec.seekDeadlineNs ?? 0)) {
+        rec.seekTimer = window.setTimeout(
+          onSeekBudget,
+          timerDelayMs(rec.seekDeadlineNs ?? nowNs, nowNs)
+        );
+        return;
+      }
       rec.seekTimer = void 0;
+      rec.seekDeadlineNs = void 0;
       rec.seeking = false;
       rec.seekKind = void 0;
-    }, 600);
+    };
+    rec.seekTimer = window.setTimeout(onSeekBudget, timerDelayMs(rec.seekDeadlineNs, systemClock.nowNs()));
     const clear = () => {
       rec.seeking = false;
       rec.seekKind = void 0;
@@ -7445,12 +7508,12 @@ var Engine = class _Engine {
           return;
         }
       }
-      if (now - this.lastPaintAt >= 1e3 / 30) {
+      if (now - this.lastPaintAt >= _Engine.PAINT_INTERVAL_NS) {
         this.lastPaintAt = now;
         this.syncElements(false);
         this.draw();
       }
-      if (now - this.lastUiTimeAt >= 1e3 / 15) {
+      if (now - this.lastUiTimeAt >= _Engine.UI_INTERVAL_NS) {
         this.lastUiTimeAt = now;
         this.onTime?.(this.t);
       }
@@ -7508,7 +7571,7 @@ var Engine = class _Engine {
     const t = this.t;
     const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
     this.stallOpen = {
-      at: Math.round(performance.now() - this.createdAt),
+      at: Math.round(systemClock.nowNs() - this.createdAtNs),
       cause,
       clip: span?.clip.id ?? "\u2014"
     };
@@ -7520,8 +7583,8 @@ var Engine = class _Engine {
   }
   noteStallEnd() {
     if (!this.stallOpen) return;
-    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
-    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    const waitedNs = Math.round(systemClock.nowNs() - this.createdAtNs) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waitedNs) };
     this.stallLog = pushStall(this.stallLog, done);
     this.stallOpen = null;
     this.onStallEnd?.(done);
@@ -7631,8 +7694,8 @@ var Engine = class _Engine {
           tolerance,
           playing: this.playing,
           seekInFlight: !!rec?.seeking,
-          msSinceLastCorrection: rec?.lastDriftSeekAt ? performance.now() - rec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
-          cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+          nsSinceLastCorrection: rec?.lastDriftSeekAt ? systemClock.nowNs() - rec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+          cooldownNs: DRIFT_SEEK_COOLDOWN_NS
         });
         if (decision.seek)
           this.seekEl(
@@ -7685,8 +7748,8 @@ var Engine = class _Engine {
               tolerance: tol,
               playing: this.playing,
               seekInFlight: !!orec.seeking,
-              msSinceLastCorrection: orec.lastDriftSeekAt ? performance.now() - orec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
-              cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+              nsSinceLastCorrection: orec.lastDriftSeekAt ? systemClock.nowNs() - orec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+              cooldownNs: DRIFT_SEEK_COOLDOWN_NS
             });
             if (odec.seek) this.seekEl(orec, c.mediaId, local, odec.kind);
             if (el.playbackRate !== 1) el.playbackRate = 1;
@@ -7722,8 +7785,8 @@ var Engine = class _Engine {
                 tolerance: tol,
                 playing: this.playing,
                 seekInFlight: !!vrec.seeking,
-                msSinceLastCorrection: vrec.lastDriftSeekAt ? performance.now() - vrec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
-                cooldownMs: DRIFT_SEEK_COOLDOWN_MS
+                nsSinceLastCorrection: vrec.lastDriftSeekAt ? systemClock.nowNs() - vrec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+                cooldownNs: DRIFT_SEEK_COOLDOWN_NS
               });
               if (vdec.seek) this.seekEl(vrec, c.mediaId, local, vdec.kind);
             }
@@ -10495,13 +10558,13 @@ var Engine = class _Engine {
       const dur = this.duration();
       rec.start(500);
       await this.play();
-      const deadline = performance.now() + (dur + 15) * 1e3;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1e9;
       while (rec.state === "recording" && !recorderError) {
         onProgress(Math.min(1, this.t / Math.max(1e-3, dur)));
         if (!this.playing) break;
-        if (performance.now() > deadline)
+        if (reached(systemClock.nowNs(), deadlineNs))
           throw new Error("Export timed out before playback finished");
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       const endedEarly = this.t < dur - 0.03;
       if (rec.state !== "inactive") rec.stop();
@@ -10631,7 +10694,7 @@ var Engine = class _Engine {
     try {
       await probe.configure({ codec, width: w, height: h, framerate: fps, bitrate: 2e6 });
       const n2 = Math.max(4, Math.min(24, sampleFrames));
-      const started = performance.now();
+      const startedNs = systemClock.nowNs();
       for (let f = 0; f < n2; f++) {
         if (encError) break;
         const t = f / n2 * dur;
@@ -10641,7 +10704,7 @@ var Engine = class _Engine {
         vf.close();
       }
       await probe.flush();
-      const elapsed = performance.now() - started;
+      const elapsed = toMs(systemClock.nowNs() - startedNs);
       if (encError || counted === 0) return null;
       const throughput = recordThroughput(counted, elapsed, { width: w, height: h });
       this.throughput = throughput;
@@ -11112,7 +11175,7 @@ var Engine = class _Engine {
       let lastKeyFrame = -keyEvery;
       await this.play();
       audioArmed = true;
-      const deadline = performance.now() + (dur + 15) * 1e3;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1e9;
       while (this.playing || this.t < dur - 0.03) {
         const targetT = frame / opts.fps;
         if (this.t >= targetT - 2e-3) {
@@ -11135,11 +11198,11 @@ var Engine = class _Engine {
         }
         onProgress(Math.min(1, this.t / Math.max(1e-3, dur)));
         if (encError) break;
-        if (performance.now() > deadline) {
+        if (reached(systemClock.nowNs(), deadlineNs)) {
           encError = new Error("MP4 export timed out before the timeline finished");
           break;
         }
-        await new Promise((r) => setTimeout(r, 16));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       audioArmed = false;
       await videoEncoder.flush();
@@ -11225,8 +11288,8 @@ var Engine = class _Engine {
       void this.play();
       for (let f = 0; f < frames; f++) {
         const targetT = f * frameDur;
-        const deadline = performance.now() + 400;
-        while (this.t < targetT && performance.now() < deadline) {
+        const deadlineNs = systemClock.nowNs() + 400 * NS_PER_MS;
+        while (this.t < targetT && !reached(systemClock.nowNs(), deadlineNs)) {
           await new Promise((r) => requestAnimationFrame(() => r(null)));
         }
         await this.frameReadyAt(Math.min(dur, targetT), 400);

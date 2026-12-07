@@ -1,3 +1,5 @@
+import { NS_PER_MS, nsToSeconds } from "./clock";
+
 // MayoCut — the rules that decide when the play loop may advance.
 //
 // These were tangled inside Engine.loopRaf(), where they could only be exercised
@@ -88,6 +90,14 @@ export type SeekKind = "sync" | "drift";
  * exactly this when the cooldown is removed (407 seeks where 84 do the job).
  */
 export const DRIFT_SEEK_COOLDOWN_MS = 900;
+/**
+ * The same cooldown in nanoseconds — what the play loop actually compares against.
+ *
+ * Every timing constant in this file is stated in both units on purpose: the
+ * millisecond value is the human-readable definition, and the nanosecond value is
+ * what the engine uses. Keeping them derived means they cannot drift apart.
+ */
+export const DRIFT_SEEK_COOLDOWN_NS = DRIFT_SEEK_COOLDOWN_MS * NS_PER_MS;
 
 /**
  * Beyond this much drift, the picture on screen is simply the wrong part of the
@@ -112,9 +122,10 @@ export function driftCorrection(input: {
   playing: boolean;
   /** a seek we already issued has not landed */
   seekInFlight: boolean;
-  /** since the last drift correction, milliseconds */
-  msSinceLastCorrection: number;
-  cooldownMs?: number;
+  /** since the last drift correction, NANOSECONDS */
+  nsSinceLastCorrection: number;
+  /** overrides the cooldown, in nanoseconds */
+  cooldownNs?: number;
 }): { seek: boolean; kind: SeekKind } {
   const none: { seek: false; kind: "drift" } = { seek: false, kind: "drift" };
   if (!Number.isFinite(input.drift)) return none;
@@ -127,9 +138,9 @@ export function driftCorrection(input: {
   // often than the decoder can act on.
   if (!input.playing) return { seek: true, kind: "sync" };
   if (input.seekInFlight) return none;
-  const cooldown = input.cooldownMs ?? DRIFT_SEEK_COOLDOWN_MS;
-  const since = Number.isFinite(input.msSinceLastCorrection)
-    ? input.msSinceLastCorrection
+  const cooldown = input.cooldownNs ?? DRIFT_SEEK_COOLDOWN_NS;
+  const since = Number.isFinite(input.nsSinceLastCorrection)
+    ? input.nsSinceLastCorrection
     : Number.POSITIVE_INFINITY;
   if (since < cooldown) return none;
   return { seek: true, kind: "drift" };
@@ -407,16 +418,27 @@ export function waitDecision(input: {
  * it the moment the picture returns.
  */
 export const PREPARING_BADGE_DELAY_MS = 220;
+export const PREPARING_BADGE_DELAY_NS = PREPARING_BADGE_DELAY_MS * NS_PER_MS;
 
 export function showPreparingBadge(input: {
+  /** nanoseconds, from the same clock as `now` */
   waitingSince: number | null;
   now: number;
   brokenAtPlayhead: boolean;
 }): boolean {
   if (input.brokenAtPlayhead) return false;
   if (input.waitingSince === null) return false;
+  // A NaN or infinite clock reading must not show the badge at all. Note that
+  // `waited >= threshold` already returns false for NaN, so this cannot be
+  // demonstrated with a NaN assertion in the tests — it is here to keep the
+  // intent explicit and to stop a future edit from making the comparison
+  // `!(waited < threshold)` or similar, which would swallow NaN as "show it".
+  if (!Number.isFinite(input.now) || !Number.isFinite(input.waitingSince)) return false;
   const waited = input.now - input.waitingSince;
-  return waited >= PREPARING_BADGE_DELAY_MS;
+  // A clock that went backwards (a shell that reset `performance.now`) must not
+  // leave the badge stuck on. A negative wait is "not waiting".
+  if (waited < 0) return false;
+  return waited >= PREPARING_BADGE_DELAY_NS;
 }
 
 /**
@@ -504,12 +526,12 @@ export interface DeviceSummary {
 }
 
 export interface StallEntry {
-  /** ms since the engine was created */
+  /** NANOSECONDS since the engine was created */
   at: number;
   cause: StallCause;
   /** nearest main clip being played, for a human to recognise */
   clip: string;
-  /** how long the wait lasted, ms (filled in when it ends) */
+  /** how long the wait lasted, in NANOSECONDS (filled in when it ends) */
   waited?: number;
 }
 
@@ -544,5 +566,8 @@ export function stallReportSummary(log: StallEntry[], device: DeviceSummary): st
     .join(", ");
   const mem = device.memoryGb ? `, ${device.memoryGb} GB RAM` : "";
   const cores = device.cores ? `, ${device.cores} cores` : "";
-  return `${log.length} stall(s), ${(total / 1000).toFixed(1)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
+  // Nanoseconds to seconds at the point of display. `waited` is summed in ns, so
+  // a run of sub-millisecond waits still adds up instead of rounding to zero.
+  const seconds = nsToSeconds(total);
+  return `${log.length} stall(s), ${seconds.toFixed(3)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
 }
