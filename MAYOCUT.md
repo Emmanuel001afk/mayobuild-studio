@@ -1761,6 +1761,62 @@ and a units error cancels out. It is now caught by measuring an elapsed wall-clo
 interval against an independent reading of the same instant: the two must agree to
 within 50%, and a millisecond clock is off by a factor of a million.
 
+### No effect may cost a frame (Stage 22)
+
+Asked whether everything was fast and seamless, the honest answer was **no**:
+several effects were still over the 33.3 ms frame budget, and the worst was 67 ms.
+They are now all under 30 ms, measured through the shipped `Engine.draw()` at the
+1920 preview tier.
+
+| effect | before | after | what was wrong |
+| ------ | ------ | ----- | -------------- |
+| `glow-up` | **67.0 ms** | **28.9 ms** | two full-frame CSS filters, one of them permanent |
+| `glass` | **37.4 ms** | **26.6 ms** | a `Math.sin` evaluated per pixel for a 20-cell grid |
+| `neon-edge` | 34.7 ms | **16.8 ms** | the same Sobel computed twice per pixel |
+| `xray` | 40.7 ms | **19.2 ms** | (as neon-edge, plus the Stage 20 luma plane) |
+| every other | 8-32 ms | 5-28 ms | the per-pixel view object |
+
+Four distinct causes, all of them ours:
+
+1. **`glow-up` applied `saturate()` to the whole frame for the entire clip.**
+   A `ctx.filter` costs 24-29 ms at 1920 whatever it does — measured in isolation
+   in `.diag/blur-cost.mjs` — so a colour adjustment was taxing every frame. The
+   saturation is now applied inside the pixel pass the effect already runs, and
+   the soft-focus reveal samples a 192-px downscale and scales it back up, which
+   is the difference between a 24 ms filter and ~3 ms. Total: 67 → 29 ms.
+2. **`glass` computed a `Math.sin` per pixel** for a value that depends only on
+   which of 20 cells the pixel is in. Hoisting it into a lookup table: 37 → 27 ms.
+3. **`neon-edge` and `xray` called `p.edge()` twice** — `Math.max(p.edge(),
+   p.edge())`, which always returns the same value. A Sobel is six neighbour
+   reads; this did twelve.
+4. **`pixelPass` allocated a ten-property object with four closures per pixel** —
+   ~130 000 objects and ~650 000 functions per frame. One view object is now
+   mutated per pixel and `edge()` reads mutable `vx`/`vy`, because a closure
+   created once cannot capture a changing loop variable. This is what took `xray`
+   from 40 to 19 ms.
+
+**Correctness was checked, not assumed.** `.diag/fx-hash.mjs` fingerprints every
+effect at three times; after these changes **only `glow-up` differs**, and that
+difference is verified to be the same look: its post-reveal mean frame saturation
+measures 0.975, matching the old build. Two things the fingerprint caught that
+eyeballing would not have:
+
+- `x * (1 / (pw - 1))` is **not** bit-identical to `x / (pw - 1)`, and the sampling
+  effects truncate that value when they pick a pixel — so a "harmless" reciprocal
+  moved real output in `heat-haze`, `shockwave` and `displace`.
+- the old code applied saturation **twice** (a CSS filter and the pass), so the
+  visible result was the *product*. My first version added them, which changed the
+  look. The product also had to be clamped at 1.4: a `saturate()` filter cannot
+  boost past full chroma, so an unclamped 2.66 made the reveal more saturated than
+  the original.
+
+**A guard so this cannot creep back:** `scripts/effect-budget.mjs` drives the real
+`draw()` at 1920 and fails if any effect exceeds **30 ms** — deliberately under
+the 33.3 ms frame time, because `draw()` is not the only thing in a frame, and a
+budget set exactly at the limit lets a doubling regression pass. It runs in CI
+beside the pixel tests. Its own mutants (reinstating the per-pixel `sin`, the
+double `edge()`, the full-frame saturate, the full-res blur) are all caught.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

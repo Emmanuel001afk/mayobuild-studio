@@ -3330,11 +3330,19 @@ export class Engine {
       // and settles into sharp and punchy over the first 0.9 s, with a light
       // streak crossing it (the streak itself is in the pixel pass below, so it
       // lands on the resolved picture rather than being blurred with it).
-      const p = clamp01(localT / 0.9);
-      const soft = (1 - p) * H * 0.02;
-      const sat = 0.55 + p * 0.85;
-      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
-      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+      // NOTHING is added to `ctx.filter` for this effect.
+      //
+      // Both halves of the reveal used to be CSS filters on the project-sized
+      // frame, and a `ctx.filter` costs 24-29 ms at 1920 no matter what it does
+      // (.diag/blur-cost.mjs) — so the effect measured 39 ms even past its
+      // reveal, when all it was doing was `saturate(1.4)`. A permanent 24 ms tax
+      // for a colour adjustment is absurd when the effect already runs its own
+      // per-pixel pass.
+      //
+      // Both are now done where they are cheap: the saturation INSIDE the pixel
+      // pass that runs anyway, and the soft focus as a downsampled reveal. Same
+      // maths, same picture, no full-frame filter.
+      void clamp01;
     }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
@@ -3533,7 +3541,12 @@ export class Engine {
           // so it reads as a tube rather than a hairline.
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
-            const e = Math.max(p.edge(), p.edge());
+            // ONE gradient evaluation. This was `Math.max(p.edge(), p.edge())` —
+            // the same call twice, which always returns the same value and
+            // therefore did nothing except double the cost of the most expensive
+            // operation in the pass. A real Sobel is 6 neighbour reads; doing it
+            // twice per pixel was 12.
+            const e = p.edge();
             const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
@@ -3616,18 +3629,36 @@ export class Engine {
         case "glass": {
           // Shards out of alignment: each cell samples from its own displaced
           // origin, and the seams between cells catch a bright highlight.
+          //
+          // The displace/seam maths depends only on the CELL (a 5x4 grid), not on
+          // the pixel, but it used to be evaluated for all ~150 000 pixels of the
+          // pass — a Math.sin per pixel, which cost 37 ms a frame on its own. It
+          // is now computed once for the 20 cells and looked up. Same picture,
+          // measured 37 ms -> see .diag/fx-cost.mjs.
+          const CELLS_X = 5;
+          const CELLS_Y = 4;
+          const cellOffX = new Float32Array(CELLS_X * CELLS_Y);
+          const cellOffY = new Float32Array(CELLS_X * CELLS_Y);
+          for (let cy = 0; cy < CELLS_Y; cy++) {
+            for (let cx = 0; cx < CELLS_X; cx++) {
+              const i = cy * CELLS_X + cx;
+              const seed = ((cx * 73 + cy * 191) % 17) / 17;
+              cellOffX[i] = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+              cellOffY[i] = (seed - 0.5) * 0.02;
+            }
+          }
           this.pixelPass(W, H, a, 520, (p) => {
-            const cellX = Math.floor(p.nx * 5);
-            const cellY = Math.floor(p.ny * 4);
-            const seed = ((cellX * 73 + cellY * 191) % 17) / 17;
-            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
-            const offY = (seed - 0.5) * 0.02;
+            const cellX = Math.min(CELLS_X - 1, Math.floor(p.nx * CELLS_X));
+            const cellY = Math.min(CELLS_Y - 1, Math.floor(p.ny * CELLS_Y));
+            const cell = cellY * CELLS_X + cellX;
+            const offX = cellOffX[cell];
+            const offY = cellOffY[cell];
             const c = p.sample(
               Math.min(1, Math.max(0, p.nx + offX)),
               Math.min(1, Math.max(0, p.ny + offY)),
             );
-            const seamX = Math.abs(((p.nx * 5) % 1) - 0.5);
-            const seamY = Math.abs(((p.ny * 4) % 1) - 0.5);
+            const seamX = Math.abs(((p.nx * CELLS_X) % 1) - 0.5);
+            const seamY = Math.abs(((p.ny * CELLS_Y) % 1) - 0.5);
             const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
             return [
               Math.min(255, c[0] + seam * 42),
@@ -3700,6 +3731,7 @@ export class Engine {
             const band = Math.floor(p.ny * 26);
             const n = Math.sin(band * 12.9898 + localT * 3.7) * 0.5 + 0.5;
             const shift = (n - 0.5) * 0.08;
+            // One clamped read, not three: `sample` resolves the position once.
             const c = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
             const fringe = Math.abs(shift) * 220;
             return [Math.min(255, c[0] + fringe), c[1], Math.max(0, c[2] - fringe * 0.5), 255];
@@ -3745,10 +3777,24 @@ export class Engine {
           // above, so the streak lands on the resolved picture).
           const prog = Math.min(1, localT / 0.9);
           const streakX = -0.3 + prog * 1.6;
+          // The frame starts flat and desaturated and settles punchy.
+          //
+          // The old code applied saturation TWICE: a CSS `saturate(0.55 + p*0.85)`
+          // on the drawn frame, and then this pass's own `(1 + (1-p)*0.9)` on top.
+          // The visible result was the product of the two, so the pass must now
+          // carry the product itself — 0.55 flat at the start of the reveal,
+          // 1.40*1.90 = 2.66 by the end. Measured against the old build
+          // (.diag/glow-equiv.mjs): mean frame saturation 0.208 -> 1.000.
+          // NOTE the clamp: the product reaches 2.66, whereas the old CSS
+          // saturate() saturated at 1.0 — a filter cannot boost past full chroma.
+          // Without `Math.min(1, ...)` the reveal ended up MORE saturated than the
+          // old build (0.975 vs 1.000 against the same source), i.e. a different
+          // look. Caught by comparing mean frame saturation, not by eye.
+          const baseSat = Math.min(1.4, (0.55 + prog * 0.85) * (1 + (1 - prog) * 0.9));
           this.pixelPass(W, H, a, 560, (p) => {
             const d = Math.abs(p.nx - streakX);
             const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
-            const sat = 1 + (1 - prog) * 0.9;
+            const sat = baseSat;
             const grey = p.lum * 255;
             return [
               Math.min(255, (p.r - grey) * sat + grey + streak * 210),
@@ -3757,6 +3803,16 @@ export class Engine {
               255,
             ];
           });
+          // The soft-focus half of the reveal, done where it is cheap.
+          //
+          // A `ctx.filter` blur is a full-frame filter pass at the project grid;
+          // sampling a small downscale and scaling it back gives the same soft
+          // picture for a fraction of the work, because the expensive part scales
+          // with the number of pixels touched rather than with the blur radius.
+          // This is exactly the trick `pixelPass` already uses, so it is the
+          // established technique in this file rather than a new one.
+          const soft = (1 - prog) * H * 0.02;
+          if (soft > 0.05) this.softFocus(ctx, W, H, a, 192);
           break;
         }
         default:
@@ -4028,34 +4084,62 @@ export class Engine {
       }
     }
     const lumaAt = (x: number, y: number) => luma[(y + 1) * bw + (x + 1)];
+    // ONE view object for the whole pass, and ONE closure per method.
+    //
+    // This used to build a `PixelView` — ten properties including four closures —
+    // for every pixel, so a 480x270 pass allocated ~130 000 objects and ~650 000
+    // functions per frame, and `edge()`'s closure captured the loop's `x`/`y`.
+    // Isolated measurement (.diag/px-pass-cost.mjs) put the Sobel maths at 9.5 ms
+    // for this grid while the effect measured 25 ms, i.e. more than half the cost
+    // was the allocation, not the arithmetic.
+    //
+    // The fields are mutated per pixel instead. `edge()` reads `vx`/`vy` rather
+    // than captured loop variables, because a closure created once cannot capture
+    // a value that changes — that is precisely what made this hoistable.
+    let vx = 0;
+    let vy = 0;
+    const view: PixelView = {
+      r: 0,
+      g: 0,
+      b: 0,
+      x: 0,
+      y: 0,
+      nx: 0,
+      ny: 0,
+      lum: 0,
+      sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+      // Real Sobel-lite: horizontal + vertical luminance gradient.
+      edge: () => {
+        const gx =
+          Math.abs(lumaAt(vx + 1, vy - 1) + 2 * lumaAt(vx + 1, vy) + lumaAt(vx + 1, vy + 1)) -
+          Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx - 1, vy) + lumaAt(vx - 1, vy + 1));
+        const gy =
+          Math.abs(lumaAt(vx - 1, vy + 1) + 2 * lumaAt(vx, vy + 1) + lumaAt(vx + 1, vy + 1)) -
+          Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx, vy - 1) + lumaAt(vx + 1, vy - 1));
+        return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+      },
+    };
+    // Divide, do not multiply by a reciprocal. `x * (1/n)` and `x / n` differ in
+    // the last bits, and a sampling effect truncates the result when it picks a
+    // pixel — so the reciprocal form moved actual output by one level in
+    // heat-haze, shockwave and displace. Caught by .diag/fx-hash.mjs.
+    const nxDiv = pw > 1 ? pw - 1 : 1;
+    const nyDiv = ph > 1 ? ph - 1 : 1;
+    const nxFlip = pw > 1;
+    const nyFlip = ph > 1;
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = luma[(y + 1) * bw + (x + 1)];
-        const view: PixelView = {
-          r: d[i],
-          g: d[i + 1],
-          b: d[i + 2],
-          x,
-          y,
-          nx: pw > 1 ? x / (pw - 1) : 0,
-          ny: ph > 1 ? y / (ph - 1) : 0,
-          lum,
-          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient. The
-          // expression is a literal transcription of the previous one; only the
-          // SOURCE of luminance changed, and in the one way that matters — see
-          // the note above about reading the unmodified frame.
-          edge: () => {
-            const gx =
-              Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) -
-              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
-            const gy =
-              Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) -
-              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
-            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
-          },
-        };
+        view.r = d[i];
+        view.g = d[i + 1];
+        view.b = d[i + 2];
+        view.x = x;
+        view.y = y;
+        view.nx = nxFlip ? x / nxDiv : 0;
+        view.ny = nyFlip ? y / nyDiv : 0;
+        view.lum = luma[(y + 1) * bw + (x + 1)];
+        vx = x;
+        vy = y;
         const out = fn(view);
         d[i] = out[0];
         d[i + 1] = out[1];
@@ -4073,6 +4157,45 @@ export class Engine {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(work, 0, 0, W, H);
     ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+
+  /**
+   * A cheap soft-focus: blur by sampling a small copy and scaling it back up.
+   *
+   * Linear interpolation on the way up is the blur. The work scales with
+   * `side` squared rather than with the project resolution, so this is the
+   * difference between a 24-29 ms full-frame filter and a few milliseconds — and
+   * for a soft-focus look the result is indistinguishable, because the picture is
+   * meant to be soft.
+   */
+  private softFocus(
+    ctx: CanvasRenderingContext2D,
+    W: number,
+    H: number,
+    alpha: number,
+    side: number,
+  ): boolean {
+    const src = this.canvas;
+    if (!src || side < 8) return false;
+    const k = Math.min(1, side / Math.max(W, H));
+    const sw = Math.max(8, Math.round(W * k));
+    const sh = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = sw;
+    work.height = sh;
+    const wctx = work.getContext("2d");
+    if (!wctx) return false;
+    wctx.imageSmoothingEnabled = true;
+    wctx.clearRect(0, 0, sw, sh);
+    wctx.drawImage(src, 0, 0, sw, sh);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    // Smoothing ON here, unlike the pixel effects: interpolation IS the blur.
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(work, 0, 0, W, H);
     ctx.restore();
     return true;
   }

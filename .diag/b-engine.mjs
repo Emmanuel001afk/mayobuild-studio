@@ -7188,7 +7188,10 @@ var Engine = class _Engine {
       rec.seeking = false;
       rec.seekKind = void 0;
     };
-    rec.seekTimer = window.setTimeout(onSeekBudget, timerDelayMs(rec.seekDeadlineNs, systemClock.nowNs()));
+    rec.seekTimer = window.setTimeout(
+      onSeekBudget,
+      timerDelayMs(rec.seekDeadlineNs, systemClock.nowNs())
+    );
     const clear = () => {
       rec.seeking = false;
       rec.seekKind = void 0;
@@ -8559,11 +8562,7 @@ var Engine = class _Engine {
       if (px > 0.05) filterCss = (filterCss + ` blur(${px}px)`).trim();
     }
     if (eff === "glow-up") {
-      const p = clamp014(localT / 0.9);
-      const soft = (1 - p) * H * 0.02;
-      const sat = 0.55 + p * 0.85;
-      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
-      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+      void clamp014;
     }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
@@ -8717,7 +8716,7 @@ var Engine = class _Engine {
         case "neon-edge": {
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
-            const e = Math.max(p.edge(), p.edge());
+            const e = p.edge();
             const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
@@ -8786,18 +8785,30 @@ var Engine = class _Engine {
           break;
         }
         case "glass": {
+          const CELLS_X = 5;
+          const CELLS_Y = 4;
+          const cellOffX = new Float32Array(CELLS_X * CELLS_Y);
+          const cellOffY = new Float32Array(CELLS_X * CELLS_Y);
+          for (let cy = 0; cy < CELLS_Y; cy++) {
+            for (let cx = 0; cx < CELLS_X; cx++) {
+              const i = cy * CELLS_X + cx;
+              const seed = (cx * 73 + cy * 191) % 17 / 17;
+              cellOffX[i] = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+              cellOffY[i] = (seed - 0.5) * 0.02;
+            }
+          }
           this.pixelPass(W, H, a, 520, (p) => {
-            const cellX = Math.floor(p.nx * 5);
-            const cellY = Math.floor(p.ny * 4);
-            const seed = (cellX * 73 + cellY * 191) % 17 / 17;
-            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
-            const offY = (seed - 0.5) * 0.02;
+            const cellX = Math.min(CELLS_X - 1, Math.floor(p.nx * CELLS_X));
+            const cellY = Math.min(CELLS_Y - 1, Math.floor(p.ny * CELLS_Y));
+            const cell = cellY * CELLS_X + cellX;
+            const offX = cellOffX[cell];
+            const offY = cellOffY[cell];
             const c2 = p.sample(
               Math.min(1, Math.max(0, p.nx + offX)),
               Math.min(1, Math.max(0, p.ny + offY))
             );
-            const seamX = Math.abs(p.nx * 5 % 1 - 0.5);
-            const seamY = Math.abs(p.ny * 4 % 1 - 0.5);
+            const seamX = Math.abs(p.nx * CELLS_X % 1 - 0.5);
+            const seamY = Math.abs(p.ny * CELLS_Y % 1 - 0.5);
             const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
             return [
               Math.min(255, c2[0] + seam * 42),
@@ -8898,10 +8909,11 @@ var Engine = class _Engine {
         case "glow-up": {
           const prog = Math.min(1, localT / 0.9);
           const streakX = -0.3 + prog * 1.6;
+          const baseSat = Math.min(1.4, (0.55 + prog * 0.85) * (1 + (1 - prog) * 0.9));
           this.pixelPass(W, H, a, 560, (p) => {
             const d = Math.abs(p.nx - streakX);
             const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
-            const sat = 1 + (1 - prog) * 0.9;
+            const sat = baseSat;
             const grey = p.lum * 255;
             return [
               Math.min(255, (p.r - grey) * sat + grey + streak * 210),
@@ -8910,6 +8922,8 @@ var Engine = class _Engine {
               255
             ];
           });
+          const soft = (1 - prog) * H * 0.02;
+          if (soft > 0.05) this.softFocus(ctx, W, H, a, 192);
           break;
         }
         default:
@@ -9121,30 +9135,42 @@ var Engine = class _Engine {
       }
     }
     const lumaAt = (x, y) => luma[(y + 1) * bw + (x + 1)];
+    let vx = 0;
+    let vy = 0;
+    const view2 = {
+      r: 0,
+      g: 0,
+      b: 0,
+      x: 0,
+      y: 0,
+      nx: 0,
+      ny: 0,
+      lum: 0,
+      sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+      // Real Sobel-lite: horizontal + vertical luminance gradient.
+      edge: () => {
+        const gx = Math.abs(lumaAt(vx + 1, vy - 1) + 2 * lumaAt(vx + 1, vy) + lumaAt(vx + 1, vy + 1)) - Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx - 1, vy) + lumaAt(vx - 1, vy + 1));
+        const gy = Math.abs(lumaAt(vx - 1, vy + 1) + 2 * lumaAt(vx, vy + 1) + lumaAt(vx + 1, vy + 1)) - Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx, vy - 1) + lumaAt(vx + 1, vy - 1));
+        return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+      }
+    };
+    const nxDiv = pw > 1 ? pw - 1 : 1;
+    const nyDiv = ph > 1 ? ph - 1 : 1;
+    const nxFlip = pw > 1;
+    const nyFlip = ph > 1;
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = luma[(y + 1) * bw + (x + 1)];
-        const view2 = {
-          r: d[i],
-          g: d[i + 1],
-          b: d[i + 2],
-          x,
-          y,
-          nx: pw > 1 ? x / (pw - 1) : 0,
-          ny: ph > 1 ? y / (ph - 1) : 0,
-          lum,
-          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient. The
-          // expression is a literal transcription of the previous one; only the
-          // SOURCE of luminance changed, and in the one way that matters — see
-          // the note above about reading the unmodified frame.
-          edge: () => {
-            const gx = Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
-            const gy = Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
-            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
-          }
-        };
+        view2.r = d[i];
+        view2.g = d[i + 1];
+        view2.b = d[i + 2];
+        view2.x = x;
+        view2.y = y;
+        view2.nx = nxFlip ? x / nxDiv : 0;
+        view2.ny = nyFlip ? y / nyDiv : 0;
+        view2.lum = luma[(y + 1) * bw + (x + 1)];
+        vx = x;
+        vy = y;
         const out = fn(view2);
         d[i] = out[0];
         d[i + 1] = out[1];
@@ -9158,6 +9184,37 @@ var Engine = class _Engine {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(work, 0, 0, W, H);
     ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+  /**
+   * A cheap soft-focus: blur by sampling a small copy and scaling it back up.
+   *
+   * Linear interpolation on the way up is the blur. The work scales with
+   * `side` squared rather than with the project resolution, so this is the
+   * difference between a 24-29 ms full-frame filter and a few milliseconds — and
+   * for a soft-focus look the result is indistinguishable, because the picture is
+   * meant to be soft.
+   */
+  softFocus(ctx, W, H, alpha, side) {
+    const src = this.canvas;
+    if (!src || side < 8) return false;
+    const k = Math.min(1, side / Math.max(W, H));
+    const sw = Math.max(8, Math.round(W * k));
+    const sh = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = sw;
+    work.height = sh;
+    const wctx = work.getContext("2d");
+    if (!wctx) return false;
+    wctx.imageSmoothingEnabled = true;
+    wctx.clearRect(0, 0, sw, sh);
+    wctx.drawImage(src, 0, 0, sw, sh);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(work, 0, 0, W, H);
     ctx.restore();
     return true;
   }

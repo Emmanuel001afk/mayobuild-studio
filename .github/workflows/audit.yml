@@ -21,6 +21,7 @@ on:
       - "src/mayocut/**"
       - "scripts/smoke-*.mjs"
       - "scripts/pixel-render.mjs"
+      - "scripts/effect-budget.mjs"
       - "desktop/native-export.cjs"
       - "desktop/shell-port.cjs"
       - "desktop/main.cjs"
@@ -78,6 +79,14 @@ jobs:
         run: |
           npm install --no-save --ignore-scripts @napi-rs/canvas
           node scripts/pixel-render.mjs
+
+      # Two reported playback stalls came from effect cost exceeding the frame
+      # budget BEFORE any video decoding. A pixel test cannot see that: the
+      # picture was correct, it just took two frames to compose. This asserts the
+      # TIMING, so the cost cannot creep back unnoticed.
+      - name: Effect cost must fit in a frame
+        run: |
+          node --expose-gc scripts/effect-budget.mjs
 
       # The native (Electron/desktop) exporter is the one place that can render a
       # reversed clip with real backwards audio, because it has ffmpeg. Nothing
