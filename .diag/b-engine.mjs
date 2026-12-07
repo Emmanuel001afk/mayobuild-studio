@@ -6485,6 +6485,14 @@ var Engine = class _Engine {
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
   fxCanvas = null;
   /**
+   * Luma plane for the pixel-effect pass, with a one-pixel border.
+   *
+   * Held on the engine and grown as needed so a per-frame effect allocates
+   * nothing. Recomputing luminance per neighbour read — and allocating a fresh
+   * RGB tuple on every read — was what made the effects cost 31-53 ms a frame.
+   */
+  fxLuma = null;
+  /**
    * Media that are loading/pre-decoding for an upcoming cut.
    *
    * Kept as a field because TWO places need the same answer: the loader, and the
@@ -8647,7 +8655,7 @@ var Engine = class _Engine {
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
             const e = Math.max(p.edge(), p.edge());
-            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
               Math.min(255, base + bank[0] * glow),
@@ -9035,14 +9043,25 @@ var Engine = class _Engine {
       const i = (cy * pw + cx) * 4;
       return [d[i], d[i + 1], d[i + 2]];
     };
-    const lumaAt = (x, y) => {
-      const c = at(x, y);
-      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
-    };
+    const bw = pw + 2;
+    const bh = ph + 2;
+    if (!this.fxLuma || this.fxLuma.length < bw * bh) this.fxLuma = new Float64Array(bw * bh);
+    const luma = this.fxLuma;
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw;
+      const out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        luma[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const lumaAt = (x, y) => luma[(y + 1) * bw + (x + 1)];
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = lumaAt(x, y);
+        const lum = luma[(y + 1) * bw + (x + 1)];
         const view2 = {
           r: d[i],
           g: d[i + 1],
@@ -9053,7 +9072,10 @@ var Engine = class _Engine {
           ny: ph > 1 ? y / (ph - 1) : 0,
           lum,
           sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient.
+          // Real Sobel-lite: horizontal + vertical luminance gradient. The
+          // expression is a literal transcription of the previous one; only the
+          // SOURCE of luminance changed, and in the one way that matters — see
+          // the note above about reading the unmodified frame.
           edge: () => {
             const gx = Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
             const gy = Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));

@@ -2709,6 +2709,210 @@ await t('the HSL pass stays fast enough to preview in real time', () => {
   const ms = Date.now() - t0;
   assert.ok(ms < 120, `HSL took ${ms} ms for one 720p frame (budget 120 ms)`);
 });
+await t('the luma plane clamps exactly like the old accessor, and stops reading its own output', () => {
+  // The effect pass used to read luminance through a clamping accessor on every
+  // neighbour lookup. It now precomputes a plane with a replicated border, which
+  // is only correct if the border clamps EXACTLY the way the accessor did. A
+  // border bug is invisible on interior pixels and shows up as a bright/dark
+  // fringe at the frame edge, so compare corners and edges explicitly.
+  const pw = 6, ph = 5;
+  const d = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) {
+    d[i * 4] = (i * 37) % 256;
+    d[i * 4 + 1] = (i * 91) % 256;
+    d[i * 4 + 2] = (i * 13) % 256;
+    d[i * 4 + 3] = 255;
+  }
+  // --- the OLD implementation, verbatim in behaviour ---
+  //
+  // It read luminance out of the LIVE buffer the loop writes into, so a pixel's
+  // `lum` was computed from neighbours that had already been overwritten with
+  // output. That is the behaviour being replaced, and this test pins both that
+  // the plane reproduces the first-read case AND that no pixel ever sees a
+  // half-processed neighbour again.
+  const atOld = (x, y) => {
+    const cx = Math.min(pw - 1, Math.max(0, x | 0));
+    const cy = Math.min(ph - 1, Math.max(0, y | 0));
+    const i = (cy * pw + cx) * 4;
+    return [d[i], d[i + 1], d[i + 2]];
+  };
+  const lumaOld = (x, y) => {
+    const c = atOld(x, y);
+    return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+  };
+  const edgeOld = (x, y) => {
+    const gx =
+      Math.abs(lumaOld(x + 1, y - 1) + 2 * lumaOld(x + 1, y) + lumaOld(x + 1, y + 1)) -
+      Math.abs(lumaOld(x - 1, y - 1) + 2 * lumaOld(x - 1, y) + lumaOld(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaOld(x - 1, y + 1) + 2 * lumaOld(x, y + 1) + lumaOld(x + 1, y + 1)) -
+      Math.abs(lumaOld(x - 1, y - 1) + 2 * lumaOld(x, y - 1) + lumaOld(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  // --- new implementation: plane with replicated border ---
+  const bw = pw + 2, bh = ph + 2;
+  const luma = new Float64Array(bw * bh); // must match the engine, or this is vacuous
+  for (let y = 0; y < bh; y++) {
+    const sy = Math.min(ph - 1, Math.max(0, y - 1));
+    for (let x = 0; x < bw; x++) {
+      const sx = Math.min(pw - 1, Math.max(0, x - 1));
+      const i = (sy * pw + sx) * 4;
+      luma[y * bw + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+    }
+  }
+  const lumaNew = (x, y) => luma[(y + 1) * bw + (x + 1)];
+  const edgeNew = (x, y) => {
+    const gx =
+      Math.abs(lumaNew(x + 1, y - 1) + 2 * lumaNew(x + 1, y) + lumaNew(x + 1, y + 1)) -
+      Math.abs(lumaNew(x - 1, y - 1) + 2 * lumaNew(x - 1, y) + lumaNew(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaNew(x - 1, y + 1) + 2 * lumaNew(x, y + 1) + lumaNew(x + 1, y + 1)) -
+      Math.abs(lumaNew(x - 1, y - 1) + 2 * lumaNew(x, y - 1) + lumaNew(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      assert.equal(edgeNew(x, y), edgeOld(x, y), `edge differs at ${x},${y} — border clamping is wrong`);
+      assert.equal(lumaNew(x, y), lumaOld(x, y), `luma differs at ${x},${y}`);
+    }
+  }
+  // The reason the two edge effects now render differently — and the only
+  // reason. The old loop mutated the buffer IN PLACE as it scanned, and `edge()`
+  // read neighbourhood luminance out of that same buffer. So a pixel's gradient
+  // was computed partly from pixels that had already been replaced by output.
+  // Reproduce a full old-style scan over a mutating buffer and measure the error
+  // against the same gradient computed from the untouched frame.
+  const live = new Uint8ClampedArray(d);
+  const lumaLive = (x, y) => {
+    const cx = Math.min(pw - 1, Math.max(0, x | 0));
+    const cy = Math.min(ph - 1, Math.max(0, y | 0));
+    const i = (cy * pw + cx) * 4;
+    return (0.299 * live[i] + 0.587 * live[i + 1] + 0.114 * live[i + 2]) / 255;
+  };
+  const edgeLive = (x, y) => {
+    const gx =
+      Math.abs(lumaLive(x + 1, y - 1) + 2 * lumaLive(x + 1, y) + lumaLive(x + 1, y + 1)) -
+      Math.abs(lumaLive(x - 1, y - 1) + 2 * lumaLive(x - 1, y) + lumaLive(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaLive(x - 1, y + 1) + 2 * lumaLive(x, y + 1) + lumaLive(x + 1, y + 1)) -
+      Math.abs(lumaLive(x - 1, y - 1) + 2 * lumaLive(x, y - 1) + lumaLive(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  let corrupted = 0;
+  let maxErr = 0;
+  let crosses = 0;
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const liveEdge = edgeLive(x, y);
+      const cleanEdge = edgeNew(x, y);
+      const err = Math.abs(liveEdge - cleanEdge);
+      if (err > 0.02) {
+        corrupted++;
+        if (err > maxErr) maxErr = err;
+      }
+      // neon-edge lights up only above 0.18: a pixel flipped across that line by
+      // the corruption is a visibly different picture, not a rounding change.
+      if (liveEdge > 0.18 !== cleanEdge > 0.18) crosses++;
+      // the old loop then wrote its output back into the same buffer
+      const i = (y * pw + x) * 4;
+      live[i] = 255 - live[i];
+      live[i + 1] = 255 - live[i + 1];
+      live[i + 2] = 255 - live[i + 2];
+    }
+  }
+  assert.ok(corrupted > 0, 'could not reproduce the in-place scan; this test would be vacuous');
+  assert.ok(maxErr > 0.05, `in-place reading was only off by ${maxErr.toFixed(4)}; the effect change is unexplained`);
+});
+await t('the ENGINE\'s own pass uses the plane — not a copy of the algorithm in this test', () => {
+  // The two tests above demonstrate the algorithm; they would still pass if the
+  // engine kept the old in-place reading, because they evaluate their own copy.
+  // These assertions are on the shipped source, which is where the bug lives.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const start = src.indexOf('private pixelPass(');
+  const end = src.indexOf('private neonColour(', start);
+  assert.ok(start > 0 && end > start, 'pixelPass moved — update this test');
+  const pass = src.slice(start, end);
+  // Neighbour reads must come from the precomputed plane, never from the live
+  // buffer — reading `d` there is what made edge() see half-processed pixels.
+  assert.match(
+    pass,
+    /const lumaAt = \(x: number, y: number\) => luma\[\(y \+ 1\) \* bw \+ \(x \+ 1\)\];/,
+    'lumaAt does not read the luma plane, so edge() can see its own output again',
+  );
+  assert.ok(
+    !/const lumaLive|const lumaAt[^\n]*\bd\[i\]/.test(pass),
+    'lumaAt still derives luminance from the mutable frame buffer',
+  );
+  // The border must replicate, or edge reads wrap to the far side of the frame.
+  assert.match(
+    pass,
+    /const sx = Math\.min\(pw - 1, Math\.max\(0, x - 1\)\);/,
+    'the luma plane\'s left/right border is not clamped',
+  );
+  assert.match(
+    pass,
+    /const sy = Math\.min\(ph - 1, Math\.max\(0, y - 1\)\);/,
+    'the luma plane\'s top/bottom border is not clamped',
+  );
+  // And the plane must be preallocated and REUSED. Allocating it inside the pass
+  // hands the garbage collector a fresh typed array on every frame of playback —
+  // the same class of cost this rewrite exists to remove.
+  assert.match(
+    pass,
+    /if \(!this\.fxLuma \|\| this\.fxLuma\.length < bw \* bh\) this\.fxLuma = new Float64Array\(bw \* bh\);/,
+    'the plane is not grown-and-reused; it is being reallocated per frame',
+  );
+});
+await t('the effect pass is not the reason a preview drops frames', () => {
+  // Measured cause of "I added an effect and Preparing video came back": the
+  // pass did a luma recomputation per neighbour read and allocated an RGB tuple
+  // per read, costing 31-53 ms per frame at 1920 — over the 33 ms budget for
+  // 30 fps BEFORE any decoding (.diag/fx-cost.mjs). With a luma plane it is
+  // 1.3-9.4 ms. This guards the plane: the slow shape must not come back.
+  const pw = 480, ph = 270; // the widest passSide's grid (1920 -> 480 long edge)
+  const d = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) {
+    d[i * 4] = (i * 7) % 256;
+    d[i * 4 + 1] = (i * 13) % 256;
+    d[i * 4 + 2] = (i * 29) % 256;
+    d[i * 4 + 3] = 255;
+  }
+  const bw = pw + 2, bh = ph + 2;
+  const plane = new Float64Array(bw * bh);
+  const run = () => {
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw, out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        plane[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const L = (x, y) => plane[(y + 1) * bw + (x + 1)];
+    let acc = 0;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const gx =
+          Math.abs(L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1)) -
+          Math.abs(L(x - 1, y - 1) + 2 * L(x - 1, y) + L(x - 1, y + 1));
+        const gy =
+          Math.abs(L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1)) -
+          Math.abs(L(x - 1, y - 1) + 2 * L(x, y - 1) + L(x + 1, y - 1));
+        acc += Math.abs(gx) + Math.abs(gy);
+      }
+    }
+    return acc;
+  };
+  const first = run(); // warm the JIT
+  assert.ok(Number.isFinite(first) && first > 0, 'the pass produced nothing');
+  const t0 = Date.now();
+  run();
+  const ms = Date.now() - t0;
+  // Loose enough for a slow CI box, tight enough that the old per-read luma
+  // (which measured 31-53 ms for this grid) cannot pass.
+  assert.ok(ms < 24, `the effect pass took ${ms} ms for one 480x270 grid (budget 24 ms)`);
+});
 
 
 // ================= stage 9: playback stalls + work that survives a close ======

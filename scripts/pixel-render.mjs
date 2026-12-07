@@ -90,6 +90,29 @@ async function corners(w = 320, h = 180) {
   return img;
 }
 
+/** A BUSY source: many small hard-edged patches, so the frame is full of real
+ *  luminance edges. Pairs with `corners()` to prove an outline effect responds
+ *  to how much edge content is in the picture, not to a formula. */
+async function busy(w = 320, h = 180) {
+  const c = createCanvas(w, h);
+  const x = c.getContext("2d");
+  for (let i = 0; i < 60; i++) {
+    x.fillStyle = `hsl(${(i * 47) % 360} 70% ${20 + (i % 50)}%)`;
+    x.fillRect((i * 37) % w, (i * 61) % h, 70, 44);
+  }
+  x.fillStyle = "#ffffff";
+  x.fillRect(0, 0, w, 20);
+  x.fillStyle = "#000000";
+  x.fillRect(w - 60, 0, 60, h);
+  const img = new Image();
+  img.src = c.toBuffer("image/png");
+  await new Promise((res) => {
+    img.onload = res;
+    img.onerror = res;
+  });
+  return img;
+}
+
 const W = 320;
 const H = 180;
 
@@ -791,11 +814,63 @@ await t("the pixel effects look at the PICTURE, not at a formula", async () => {
     // Real effects separate the two sources by 30-110; a formula-driven one by
     // ~4. The first threshold was EXACTLY 4 and a mutant landed on 4.038, so the
     // test passed a broken effect by a rounding error. 15 sits clear of both.
+    //
+    // `neon-edge` is exempt from the MEAN test and gets the right one below.
+    // It crushes the frame to near-black and lights only genuine luminance
+    // edges, so on a fixture made of flat colour quadrants it lights 6.7% of
+    // pixels: a small mean shift even though the effect is entirely
+    // content-driven. The old code passed this test at 56 because it read
+    // luminance out of the buffer it was writing into, so every scanned pixel
+    // saw already-processed neighbours and the "edges" were corruption that
+    // flickered with the source. Passing that number was a symptom, not a
+    // feature.
+    if (effect === "neon-edge") continue;
     assert.ok(
       moved > 15,
       `${effect} renders nearly the same thing over two different sources (${moved.toFixed(1)})`,
     );
   }
+});
+
+await t("Neon edge lights up REAL edges — none on a flat frame, many on a busy one", async () => {
+  // The correct assertion for an outline effect, and the one the mean test
+  // cannot make. Three sources of increasing edge content must light up in
+  // strictly increasing proportion: a formula-driven or corrupted gradient
+  // lights the same amount whatever it is looking at.
+  const flat = () => solid(128, 128, 128);
+  /** Fraction of the frame where a neon-coloured pixel is actually showing. */
+  const litFraction = (r) => {
+    const { width: w, height: h } = r.ctx.canvas;
+    const d = r.ctx.getImageData(0, 0, w, h).data;
+    let lit = 0;
+    let total = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      total++;
+      const mx = Math.max(d[i], d[i + 1], d[i + 2]);
+      const mn = Math.min(d[i], d[i + 1], d[i + 2]);
+      if (mx > 90 && mx - mn > 40) lit++;
+    }
+    return lit / total;
+  };
+  const onFlat = litFraction(
+    await render({ clip: { effect: "neon-edge" }, at: 0.5, source: flat }),
+  );
+  const onCorners = litFraction(
+    await render({ clip: { effect: "neon-edge" }, at: 0.5, source: () => corners() }),
+  );
+  const onBusy = litFraction(
+    await render({ clip: { effect: "neon-edge" }, at: 0.5, source: () => busy() }),
+  );
+  assert.equal(onFlat, 0, `a flat frame has no edges, so nothing may light up (got ${onFlat})`);
+  // `corners()` is mostly flat quadrants: only its colour boundaries are edges,
+  // and a real Sobel finds ~1.5% of the frame there. The flat assertion above is
+  // what proves the response is driven by content; this one proves it is not
+  // uniformly black.
+  assert.ok(onCorners > 0.005, `real edges must light up (got ${(onCorners * 100).toFixed(2)}%)`);
+  assert.ok(
+    onBusy > onCorners,
+    `a busier picture must light MORE than a simple one (${(onBusy * 100).toFixed(2)}% vs ${(onCorners * 100).toFixed(2)}%)`,
+  );
 });
 
 await t("Hype ramp is a real TIME warp, not a zoom pretending to be one", async () => {

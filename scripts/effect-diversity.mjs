@@ -94,7 +94,16 @@ async function frameFor(effect, at, img) {
   });
   const e = new E.Engine(p);
   e.setMedia([
-    { id: "img1", name: "s.png", kind: "image", size: 10, createdAt: 1, duration: 0, width: W, height: H },
+    {
+      id: "img1",
+      name: "s.png",
+      kind: "image",
+      size: 10,
+      createdAt: 1,
+      duration: 0,
+      width: W,
+      height: H,
+    },
   ]);
   e.els.set("img1", { el: img, url: "a" });
   // bind() resizes the canvas to the PROJECT grid (1920x1080), so the canvas
@@ -205,7 +214,17 @@ for (let i = 0; i < ids.length; i++) {
     const B = devs.get(ids[j]);
     // An effect that does nothing cannot be "similar to" anything meaningful.
     if (A.mag < 1e-3 || B.mag < 1e-3) continue;
-    pairs.push({ a: ids[i], b: ids[j], d: shapeDistance(A.unit, B.unit) });
+    // TWO-WAY similarity. A one-directional comparison reports "neon edge and VHS
+    // are the same shape" when the truth is that neon edge sweeps colour onto
+    // every pixel, so its LOW-AMPLITUDE VHS pattern gets swamped in the dot
+    // product. Points that neon edge lights up are mostly points VHS touches, but
+    // not the other way round — the pair is not a duplicate, it is an outlier.
+    // Requiring both directions to agree makes a sparse/spiky effect have to be
+    // contained by its partner before it can be called one.
+    const d = Math.max(shapeDistance(A.unit, B.unit), shapeDistance(B.unit, A.unit));
+    const rel = Math.min(A.mag, B.mag) / Math.max(A.mag, B.mag);
+    if (rel < 0.15) continue; // an amplitude outlier is not a look-alike
+    pairs.push({ a: ids[i], b: ids[j], d, rel });
   }
 }
 

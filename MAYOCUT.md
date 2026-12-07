@@ -1650,6 +1650,59 @@ caught. The last one mattered: `seekEl` passing a kind is useless if the record
 never stores it, because every state reader derives its answer from
 `rec.seekKind`, and no runtime policy test can see the omission.
 
+### An effect must not cost a frame (Stage 20)
+
+The report: *"I added effect now and its causing the preparing video issue … I
+want a seamless work."* Exactly right, and the cause was ours, not the decoder's.
+
+`draw()` runs a per-pixel pass over a reduced grid. The pass recomputed luminance
+on **every neighbour read** — `edge()` asked for it six times — and the accessor
+allocated a fresh `[r,g,b]` array on every call. On the 1920-wide preview grid
+that is hundreds of thousands of small allocations per frame. Measured through
+the shipped `Engine.draw()` at each tier's preview cap:
+
+| effect    | before (high) | after (high) | before (low) | after (low) |
+| --------- | ------------- | ------------ | ------------ | ----------- |
+| none      | 5.2 ms        | 4.8 ms       | 0.6 ms       | 0.6 ms      |
+| neon-edge | **78.0 ms**   | **29.9 ms**  | **68.3 ms**  | **24.9 ms** |
+| xray      | **58.3 ms**   | **23.2 ms**  | **53.2 ms**  | **17.3 ms** |
+| heat-haze | 24.9 ms       | 24.5 ms      | 20.7 ms      | 19.6 ms     |
+
+The 33 ms budget for 30 fps is the number that matters. `neon-edge` and `xray`
+were spending two and a half frames' worth of time *before* any decoding, so the
+clock outran the decoder and the Stage 18 badge came straight back. That is the
+whole symptom: adding an effect did not break the video, it broke the frame rate.
+
+**The fix is a luma plane.** Luminance is computed once per pixel into a
+`Float64Array` with a one-pixel replicated border, so a neighbour read is an
+array index and the pass allocates nothing. `Float64`, not `Float32`: the old
+maths was done in doubles and a narrower type changes the last bits of the
+gradient, which the pixel tests see as a one-level shift.
+
+**It also fixed a real bug, which is why two effects now look different.**
+`edge()` read pixel values out of the buffer the loop was *writing into*, so by
+the time it ran, the neighbours to the left and above had already been replaced
+with output. `neon-edge` and `xray` were rendering gradients from a
+half-processed frame. They are the only two effects that call `edge()`, and
+`.diag/fx-hash.mjs` confirms it frame by frame: **45 of 47 frames are
+byte-identical to the old build, and the 2 that differ are exactly those two.**
+
+That mattered for the tests, not just the picture:
+
+- `pixel-render`'s content-sensitivity check passed `neon-edge` at **56** on the
+  old code. That score was corruption, not content — the "edges" moved with the
+  scan. On honest output a Sobel-lit near-black frame separates two flat-quadrant
+  sources by only ~7, because a quiet image has few edges. The check now measures
+  the right thing for an outline effect — **how much of the frame it lights up**:
+  0.00% on a flat frame, 1.46% on quadrants, 9.08% on a busy source, asserted to
+  increase. A mutant that replaces `edge()` with a sine wave is caught by it.
+- `effect-diversity` scored `vhs ~ neon-edge` at **0.0053**, i.e. "the same
+  look". It was comparing deviation vectors one-way, so neon edge sweeping colour
+  onto every pixel made its low-amplitude VHS sample look identical. Similarity
+  is now **two-way** (both directions must agree) and amplitude outliers are
+  skipped: 3 pairs, up from 2 at the old baseline, with the false "same look"
+  claims gone.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

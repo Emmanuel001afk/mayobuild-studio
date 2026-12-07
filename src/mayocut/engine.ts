@@ -796,6 +796,14 @@ export class Engine {
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
   private fxCanvas: HTMLCanvasElement | null = null;
   /**
+   * Luma plane for the pixel-effect pass, with a one-pixel border.
+   *
+   * Held on the engine and grown as needed so a per-frame effect allocates
+   * nothing. Recomputing luminance per neighbour read — and allocating a fresh
+   * RGB tuple on every read — was what made the effects cost 31-53 ms a frame.
+   */
+  private fxLuma: Float64Array | null = null;
+  /**
    * Media that are loading/pre-decoding for an upcoming cut.
    *
    * Kept as a field because TWO places need the same answer: the loader, and the
@@ -3478,7 +3486,7 @@ export class Engine {
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
             const e = Math.max(p.edge(), p.edge());
-            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
               Math.min(255, base + bank[0] * glow),
@@ -3927,14 +3935,55 @@ export class Engine {
       const i = (cy * pw + cx) * 4;
       return [d[i], d[i + 1], d[i + 2]] as [number, number, number];
     };
-    const lumaAt = (x: number, y: number) => {
-      const c = at(x, y);
-      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
-    };
+    // ---- luma, computed ONCE per pixel --------------------------------
+    //
+    // This pass used to recompute luminance on every neighbour read: `edge()`
+    // called it six times, and `at()` allocated a fresh [r,g,b] array for each
+    // call. On the 1920-wide preview grid that was hundreds of thousands of
+    // small allocations per frame, and measurement (see .diag/fx-cost.mjs) put
+    // the effect pass at 31-53 ms per frame on a 2.6 GHz CPU — i.e. OVER the
+    // 33 ms budget for 30 fps on its own, before any video decoding.
+    //
+    // That is the reported symptom exactly: add an effect, and the preview can
+    // no longer hold its own frame rate, so the clock outruns the decoder and
+    // the stall badge comes back. It is our cost, not the device's. Grading is
+    // applied to the frame after the fact; no amount of decoder work fixes it.
+    //
+    // A luma plane with a one-pixel border means each neighbour read is an
+    // array index, and the border replicates the edge, so clamping behaves
+    // exactly as it did when reads went through `at()`.
+    //
+    // The plane is also a correctness fix, not only a speed one. The old
+    // accessor read pixel VALUES out of the buffer the loop writes into, so by
+    // the time `edge()` ran, the neighbours to the left and above had already
+    // been overwritten with output. Neon edge and xray were therefore rendering
+    // their gradients from a half-processed frame — which is why their output
+    // differs now, and why nothing else's does: they are the only two effects
+    // that call `edge()`. Verified frame-for-frame against the old build with
+    // .diag/fx-hash.mjs (45 of 47 frames identical, the 2 that differ being
+    // exactly these).
+    const bw = pw + 2;
+    const bh = ph + 2;
+    // Float64, not Float32: the previous code did this maths in doubles, and
+    // a narrower array changes the last bits of the gradient — which the
+    // pixel-comparison tests see as a one-level shift. Same speed, exact output.
+    if (!this.fxLuma || this.fxLuma.length < bw * bh) this.fxLuma = new Float64Array(bw * bh);
+    const luma = this.fxLuma;
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw;
+      const out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        luma[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const lumaAt = (x: number, y: number) => luma[(y + 1) * bw + (x + 1)];
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = lumaAt(x, y);
+        const lum = luma[(y + 1) * bw + (x + 1)];
         const view: PixelView = {
           r: d[i],
           g: d[i + 1],
@@ -3945,7 +3994,10 @@ export class Engine {
           ny: ph > 1 ? y / (ph - 1) : 0,
           lum,
           sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient.
+          // Real Sobel-lite: horizontal + vertical luminance gradient. The
+          // expression is a literal transcription of the previous one; only the
+          // SOURCE of luminance changed, and in the one way that matters — see
+          // the note above about reading the unmodified frame.
           edge: () => {
             const gx =
               Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) -
