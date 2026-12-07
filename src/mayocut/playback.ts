@@ -1,3 +1,5 @@
+import { NS_PER_MS, nsToSeconds } from "./clock";
+
 // MayoCut — the rules that decide when the play loop may advance.
 //
 // These were tangled inside Engine.loopRaf(), where they could only be exercised
@@ -30,15 +32,118 @@ export interface VideoPlaybackState {
   warm: boolean;
   /** cannot decode video at all — its sound plays through a shadow element */
   videoBroken: boolean;
+  /**
+   * May the transport wait for this in-flight seek?
+   *
+   * Defaults to true, because the safe reading of "a seek is in flight" is that
+   * the picture is on its way. The engine sets it false for a drift correction,
+   * which is maintenance rather than a jump to somewhere new — see `SeekKind`.
+   */
+  blocksWhileSeeking?: boolean;
 }
 
 export const HAVE_CURRENT_DATA = 2;
 
 export function blocksPlayback(s: VideoPlaybackState): boolean {
   if (s.videoBroken) return false; // nothing will ever arrive; do not hold the show
-  if (s.seeking) return true;
+  // Absent means "assume it holds". An unknown seek should stop the transport
+  // rather than race it: guessing wrong here puts wrong content on screen, and
+  // only a caller that knows it issued a cheap correction may opt out.
+  if (s.seeking) return s.blocksWhileSeeking !== false;
   if (s.readyState >= HAVE_CURRENT_DATA) return false;
   return !s.warm;
+}
+
+/**
+ * What KIND of seek is in flight.
+ *
+ * The distinction exists because the two are not the same event and must not be
+ * treated the same way:
+ *
+ *   "sync"   — a cut, Play-from-zero, a loop wrap, or a hard scrub. The playhead
+ *              has moved somewhere new and the element must be taken there, so
+ *              the transport genuinely cannot advance until the frame exists.
+ *
+ *   "drift"  — the loop noticed the element had slipped a fraction of a second
+ *              behind and issued a corrective seek. The element is already
+ *              showing the right neighbourhood of the clip; this is maintenance.
+ *
+ * Blocking on "drift" is what turned a slow decoder into an unwatchable video.
+ * A measured simulation of the real loop (see .diag/sim-freeze-loop.mjs) with a
+ * decoder running at 0.85x shows the difference plainly over a 171 s clip:
+ *
+ *   drift seeks freeze the transport → 84 freezes, 15.8-24.1% of wall time
+ *                                      spent in "Preparing", 0.76-0.84x speed
+ *   drift seeks never freeze it      → 0 freezes, 0% frozen, 1.0x speed
+ *
+ * The second row is not free — it issues MORE seeks (407 vs 84) — but they
+ * happen underneath a running picture, which is the whole point.
+ */
+export type SeekKind = "sync" | "drift";
+
+/**
+ * How long the loop leaves the decoder alone after a drift correction.
+ *
+ * A correcting seek is only worth issuing if the decoder has had time to act on
+ * the last one. Issuing it every frame keeps the element permanently seeking,
+ * which starves the very picture we are trying to steady — the simulation shows
+ * exactly this when the cooldown is removed (407 seeks where 84 do the job).
+ */
+export const DRIFT_SEEK_COOLDOWN_MS = 900;
+/**
+ * The same cooldown in nanoseconds — what the play loop actually compares against.
+ *
+ * Every timing constant in this file is stated in both units on purpose: the
+ * millisecond value is the human-readable definition, and the nanosecond value is
+ * what the engine uses. Keeping them derived means they cannot drift apart.
+ */
+export const DRIFT_SEEK_COOLDOWN_NS = DRIFT_SEEK_COOLDOWN_MS * NS_PER_MS;
+
+/**
+ * Beyond this much drift, the picture on screen is simply the wrong part of the
+ * clip, and a running transport would be playing the wrong content. At that
+ * point waiting for the seek is correct — it is no longer maintenance, it is a
+ * jump.
+ */
+export const DRIFT_RESYNC_SECONDS = 1.5;
+
+/**
+ * Should the loop correct the element's drift, and if so, must it wait?
+ *
+ * Returned instead of a bare boolean so the caller cannot accidentally treat a
+ * cheap correction as a reason to freeze the show — the seek kind is carried
+ * with the decision.
+ */
+export function driftCorrection(input: {
+  /** element.currentTime - intended source time, in seconds */
+  drift: number;
+  /** how far off is invisible */
+  tolerance: number;
+  playing: boolean;
+  /** a seek we already issued has not landed */
+  seekInFlight: boolean;
+  /** since the last drift correction, NANOSECONDS */
+  nsSinceLastCorrection: number;
+  /** overrides the cooldown, in nanoseconds */
+  cooldownNs?: number;
+}): { seek: boolean; kind: SeekKind } {
+  const none: { seek: false; kind: "drift" } = { seek: false, kind: "drift" };
+  if (!Number.isFinite(input.drift)) return none;
+  const abs = Math.abs(input.drift);
+  if (abs <= input.tolerance) return none;
+  // The element is showing the wrong place entirely. Stop the clock and take it
+  // there; letting it run would deliver wrong content at the right time.
+  if (abs > DRIFT_RESYNC_SECONDS) return { seek: true, kind: "sync" };
+  // Mid-clip maintenance: never while another seek is landing, and not more
+  // often than the decoder can act on.
+  if (!input.playing) return { seek: true, kind: "sync" };
+  if (input.seekInFlight) return none;
+  const cooldown = input.cooldownNs ?? DRIFT_SEEK_COOLDOWN_NS;
+  const since = Number.isFinite(input.nsSinceLastCorrection)
+    ? input.nsSinceLastCorrection
+    : Number.POSITIVE_INFINITY;
+  if (since < cooldown) return none;
+  return { seek: true, kind: "drift" };
 }
 
 /**
@@ -313,16 +418,27 @@ export function waitDecision(input: {
  * it the moment the picture returns.
  */
 export const PREPARING_BADGE_DELAY_MS = 220;
+export const PREPARING_BADGE_DELAY_NS = PREPARING_BADGE_DELAY_MS * NS_PER_MS;
 
 export function showPreparingBadge(input: {
+  /** nanoseconds, from the same clock as `now` */
   waitingSince: number | null;
   now: number;
   brokenAtPlayhead: boolean;
 }): boolean {
   if (input.brokenAtPlayhead) return false;
   if (input.waitingSince === null) return false;
+  // A NaN or infinite clock reading must not show the badge at all. Note that
+  // `waited >= threshold` already returns false for NaN, so this cannot be
+  // demonstrated with a NaN assertion in the tests — it is here to keep the
+  // intent explicit and to stop a future edit from making the comparison
+  // `!(waited < threshold)` or similar, which would swallow NaN as "show it".
+  if (!Number.isFinite(input.now) || !Number.isFinite(input.waitingSince)) return false;
   const waited = input.now - input.waitingSince;
-  return waited >= PREPARING_BADGE_DELAY_MS;
+  // A clock that went backwards (a shell that reset `performance.now`) must not
+  // leave the badge stuck on. A negative wait is "not waiting".
+  if (waited < 0) return false;
+  return waited >= PREPARING_BADGE_DELAY_NS;
 }
 
 /**
@@ -383,7 +499,10 @@ export type StallCause =
 export function stallCause(states: VideoPlaybackState[]): StallCause {
   const live = states.filter((s) => !s.videoBroken);
   if (!live.length) return "unknown";
-  if (live.some((s) => s.seeking)) return "seek";
+  // Only a seek that actually holds the transport is worth naming. A drift
+  // correction runs underneath a playing picture, so blaming it would mislabel
+  // a stall that came from somewhere else.
+  if (live.some((s) => s.seeking && s.blocksWhileSeeking !== false)) return "seek";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
   return "unknown";
@@ -407,12 +526,12 @@ export interface DeviceSummary {
 }
 
 export interface StallEntry {
-  /** ms since the engine was created */
+  /** NANOSECONDS since the engine was created */
   at: number;
   cause: StallCause;
   /** nearest main clip being played, for a human to recognise */
   clip: string;
-  /** how long the wait lasted, ms (filled in when it ends) */
+  /** how long the wait lasted, in NANOSECONDS (filled in when it ends) */
   waited?: number;
 }
 
@@ -447,5 +566,8 @@ export function stallReportSummary(log: StallEntry[], device: DeviceSummary): st
     .join(", ");
   const mem = device.memoryGb ? `, ${device.memoryGb} GB RAM` : "";
   const cores = device.cores ? `, ${device.cores} cores` : "";
-  return `${log.length} stall(s), ${(total / 1000).toFixed(1)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
+  // Nanoseconds to seconds at the point of display. `waited` is summed in ns, so
+  // a run of sub-millisecond waits still adds up instead of rounding to zero.
+  const seconds = nsToSeconds(total);
+  return `${log.length} stall(s), ${seconds.toFixed(3)} s waiting — ${parts}. Device: ${device.tier} tier, preview ${device.previewCap}px, ${device.platform}${cores}${mem}.`;
 }

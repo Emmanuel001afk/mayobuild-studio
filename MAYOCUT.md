@@ -1580,6 +1580,243 @@ today and neither fixed yet:
   APK gets a different experience for the same clip. If the report says `refill`
   and the tier is `low`, that is the direction to look.
 
+### A drift correction must never stop the show (Stage 19)
+
+The report that settled it: a **2 min 55 s** video where the badge showed
+throughout and the video itself barely played. Not a flicker — near-continuous.
+And the length of the clip was the clue, not the device.
+
+**The cause.** The play loop corrects drift by seeking an element back onto the
+playhead whenever it is more than 0.3 s off. That is ordinary and necessary. What
+was wrong was the consequence: *any* seek in flight made `blocksPlayback()`
+return true, so the transport froze for the whole seek. On a short clip a phone's
+decoder keeps up and this almost never fires. On a long clip it cannot hold real
+time, drift grows every frame, and the loop starts issuing corrections
+constantly — each one freezing the entire transport. The app was doing it to
+itself, on a schedule set by how far behind the decoder was.
+
+This is why the earlier symptom looked random *and* why it worsened with clip
+length: nothing about it is periodic, it is a feedback loop between decode
+throughput and a rule that treats maintenance as a stop.
+
+**The measurement.** `.diag/sim-freeze-loop.mjs` replays the real control flow
+(frame loop, threshold, 600 ms watchdog, element advancing on the wall clock)
+against a 171 s clip. The ideal decoder is fine; the interesting cases are not:
+
+| Decoder rate | Freezes | Time spent "preparing" | Plays at |
+| ------------ | ------- | ---------------------- | -------- |
+| 1.00×        | 0       | 0%                     | 1.00×    |
+| 0.95×        | 28      | 2.1%                   | 0.98×    |
+| 0.90×        | 56      | 4.2%                   | 0.96×    |
+| 0.85×        | 84      | 6.1%                   | 0.94×    |
+
+Then the decisive comparison — same 0.85× decoder, same 0.3 s threshold, only
+the blocking rule changed:
+
+| Seek cost | Drift seeks freeze the transport | Drift seeks do not |
+| --------- | -------------------------------- | ------------------ |
+| 400 ms    | 84 freezes, 15.8% frozen, 0.84×  | 0 freezes, 0% frozen, **1.00×** |
+| 900 ms    | 84 freezes, 24.1% frozen, 0.76×  | 0 freezes, 0% frozen, **1.00×** |
+
+The non-blocking column issues *more* seeks (407 vs 84) and is still better,
+because they happen underneath a running picture. That is the whole point: the
+cost of a seek is only worth paying when there is somewhere new to go.
+
+**The rule now.** A seek carries a kind.
+
+- `sync` — a cut, Play from zero, a loop wrap, a hard scrub, or a slip so large
+  the wrong part of the clip is on screen. The transport waits; there is nowhere
+  to advance to.
+- `drift` — a mid-clip nudge. The element is already showing the right
+  neighbourhood, so the picture keeps playing and the correction lands
+  underneath.
+
+`driftCorrection()` returns the kind with the decision, so a caller cannot
+accidentally freeze the show for a cheap correction. Two bounds keep the nudging
+from becoming its own problem: no correction while another seek is landing, and
+a **900 ms cooldown** so the decoder is never asked to act faster than it can. A
+slip beyond `DRIFT_RESYNC_SECONDS` (1.5 s) is reclassified as `sync` — at that
+point it is not maintenance, it is showing the wrong scene.
+
+`blocksPlayback()` defaults `blocksWhileSeeking` to **true**. An unknown seek
+should stop the transport rather than race it; only the caller that knows it
+issued a nudge may opt out. `stallCause()` likewise refuses to blame a
+non-blocking seek, so the diagnostic cannot mislabel the next stall.
+
+Twelve mutants were run against this — including restoring the original
+`if (s.seeking) return true`, flipping the default, reporting `drift` as `sync`,
+removing the cooldown, and never recording the kind on the record. All twelve are
+caught. The last one mattered: `seekEl` passing a kind is useless if the record
+never stores it, because every state reader derives its answer from
+`rec.seekKind`, and no runtime policy test can see the omission.
+
+### An effect must not cost a frame (Stage 20)
+
+The report: *"I added effect now and its causing the preparing video issue … I
+want a seamless work."* Exactly right, and the cause was ours, not the decoder's.
+
+`draw()` runs a per-pixel pass over a reduced grid. The pass recomputed luminance
+on **every neighbour read** — `edge()` asked for it six times — and the accessor
+allocated a fresh `[r,g,b]` array on every call. On the 1920-wide preview grid
+that is hundreds of thousands of small allocations per frame. Measured through
+the shipped `Engine.draw()` at each tier's preview cap:
+
+| effect    | before (high) | after (high) | before (low) | after (low) |
+| --------- | ------------- | ------------ | ------------ | ----------- |
+| none      | 5.2 ms        | 4.8 ms       | 0.6 ms       | 0.6 ms      |
+| neon-edge | **78.0 ms**   | **29.9 ms**  | **68.3 ms**  | **24.9 ms** |
+| xray      | **58.3 ms**   | **23.2 ms**  | **53.2 ms**  | **17.3 ms** |
+| heat-haze | 24.9 ms       | 24.5 ms      | 20.7 ms      | 19.6 ms     |
+
+The 33 ms budget for 30 fps is the number that matters. `neon-edge` and `xray`
+were spending two and a half frames' worth of time *before* any decoding, so the
+clock outran the decoder and the Stage 18 badge came straight back. That is the
+whole symptom: adding an effect did not break the video, it broke the frame rate.
+
+**The fix is a luma plane.** Luminance is computed once per pixel into a
+`Float64Array` with a one-pixel replicated border, so a neighbour read is an
+array index and the pass allocates nothing. `Float64`, not `Float32`: the old
+maths was done in doubles and a narrower type changes the last bits of the
+gradient, which the pixel tests see as a one-level shift.
+
+**It also fixed a real bug, which is why two effects now look different.**
+`edge()` read pixel values out of the buffer the loop was *writing into*, so by
+the time it ran, the neighbours to the left and above had already been replaced
+with output. `neon-edge` and `xray` were rendering gradients from a
+half-processed frame. They are the only two effects that call `edge()`, and
+`.diag/fx-hash.mjs` confirms it frame by frame: **45 of 47 frames are
+byte-identical to the old build, and the 2 that differ are exactly those two.**
+
+That mattered for the tests, not just the picture:
+
+- `pixel-render`'s content-sensitivity check passed `neon-edge` at **56** on the
+  old code. That score was corruption, not content — the "edges" moved with the
+  scan. On honest output a Sobel-lit near-black frame separates two flat-quadrant
+  sources by only ~7, because a quiet image has few edges. The check now measures
+  the right thing for an outline effect — **how much of the frame it lights up**:
+  0.00% on a flat frame, 1.46% on quadrants, 9.08% on a busy source, asserted to
+  increase. A mutant that replaces `edge()` with a sine wave is caught by it.
+- `effect-diversity` scored `vhs ~ neon-edge` at **0.0053**, i.e. "the same
+  look". It was comparing deviation vectors one-way, so neon edge sweeping colour
+  onto every pixel made its low-amplitude VHS sample look identical. Similarity
+  is now **two-way** (both directions must agree) and amplitude outliers are
+  skipped: 3 pairs, up from 2 at the old baseline, with the false "same look"
+  claims gone.
+
+### Everything is timed in nanoseconds (Stage 21)
+
+The request: *"the speed in all should be in nano seconds to anything lower if
+possible."* So the engine measures nanoseconds throughout, and converts only where
+a number is shown to a person.
+
+`src/mayocut/clock.ts` is the single source of time. Every timing constant in
+`playback.ts` is now stated twice — the millisecond value as the human-readable
+definition, and a derived nanosecond constant that the engine actually compares
+against, so the two cannot drift apart:
+
+| constant                     | ns value      | was                |
+| ---------------------------- | ------------- | ------------------ |
+| `PAINT_INTERVAL_NS` (30 Hz)  | 33 333 333 ns | `1000 / 30`        |
+| `UI_INTERVAL_NS` (15 Hz)     | 66 666 667 ns | `1000 / 15`        |
+| `SEEK_BUDGET_NS`             | 600 000 000   | `setTimeout(…, 600)` |
+| `DRIFT_SEEK_COOLDOWN_NS`     | 900 000 000   | `…CooldownMs`      |
+| `PREPARING_BADGE_DELAY_NS`   | 220 000 000   | `…BadgeDelayMs`    |
+| poll intervals               | 1 ms floor    | 200 ms / 16 ms / 90 ms |
+
+`33 333 333 ns` rather than `33 ms` matters: at 30 Hz the interval is not a whole
+number of milliseconds, and rounding it every comparison quietly runs the preview
+at 30.3 fps or 24 fps depending on which way it rounded.
+
+**What nanoseconds can and cannot buy — stated because a claim of "nanosecond
+precision" would otherwise be false.**
+
+- **Clock resolution.** `performance.now()` is already double-precision
+  milliseconds. Measured here, its smallest distinguishable step is **50 ns**, so a
+  nanosecond clock carries real sub-microsecond detail. In a browser it is
+  deliberately coarsened (1 ms, or 100 µs / 5 µs with cross-origin isolation) as a
+  Spectre mitigation; a bundled shell reports microseconds or better. Converting
+  to ns does not *find* precision the clock lacks — it stops us discarding the
+  precision it has, and makes the units of every constant explicit.
+- **Epoch nanoseconds are not representable.** A full epoch timestamp in ns
+  (~1.8e18) exceeds `Number.MAX_SAFE_INTEGER`, and at that magnitude the smallest
+  step a double can express is **256 ns** — `v + 1 === v`. So `nowNs()` is
+  measured from `timeOrigin` only, which stays exact to 1 ns for ~104 days of
+  uptime. This is asserted, not assumed.
+- **Timers cannot be made faster.** `setTimeout` clamps to an integer millisecond
+  and nested timers to 4 ms. So deadlines are **checked** at nanosecond resolution
+  and **fired** by the shortest timer the platform allows: `timerDelayMs()` rounds
+  *up* (waking early costs a whole extra timer turn), and the seek watchdog
+  re-checks `reached(nowNs, deadlineNs)` when it fires instead of trusting the
+  timer to have landed on time.
+
+Durations are now formatted in the unit the number deserves: a 300 µs wait reads
+`300 µs` rather than `0 ms`, which looked like a bug. The stall report totals in
+nanoseconds and prints seconds to three decimals, so a run of sub-millisecond waits
+adds up instead of rounding away.
+
+Verified: **451 audit assertions** (was 447), 12 mutants caught. One of those is
+worth recording — a mutant making `nowNs()` return *milliseconds* survived the
+whole suite at first, because every test compared two readings from the same clock
+and a units error cancels out. It is now caught by measuring an elapsed wall-clock
+interval against an independent reading of the same instant: the two must agree to
+within 50%, and a millisecond clock is off by a factor of a million.
+
+### No effect may cost a frame (Stage 22)
+
+Asked whether everything was fast and seamless, the honest answer was **no**:
+several effects were still over the 33.3 ms frame budget, and the worst was 67 ms.
+They are now all under 30 ms, measured through the shipped `Engine.draw()` at the
+1920 preview tier.
+
+| effect | before | after | what was wrong |
+| ------ | ------ | ----- | -------------- |
+| `glow-up` | **67.0 ms** | **28.9 ms** | two full-frame CSS filters, one of them permanent |
+| `glass` | **37.4 ms** | **26.6 ms** | a `Math.sin` evaluated per pixel for a 20-cell grid |
+| `neon-edge` | 34.7 ms | **16.8 ms** | the same Sobel computed twice per pixel |
+| `xray` | 40.7 ms | **19.2 ms** | (as neon-edge, plus the Stage 20 luma plane) |
+| every other | 8-32 ms | 5-28 ms | the per-pixel view object |
+
+Four distinct causes, all of them ours:
+
+1. **`glow-up` applied `saturate()` to the whole frame for the entire clip.**
+   A `ctx.filter` costs 24-29 ms at 1920 whatever it does — measured in isolation
+   in `.diag/blur-cost.mjs` — so a colour adjustment was taxing every frame. The
+   saturation is now applied inside the pixel pass the effect already runs, and
+   the soft-focus reveal samples a 192-px downscale and scales it back up, which
+   is the difference between a 24 ms filter and ~3 ms. Total: 67 → 29 ms.
+2. **`glass` computed a `Math.sin` per pixel** for a value that depends only on
+   which of 20 cells the pixel is in. Hoisting it into a lookup table: 37 → 27 ms.
+3. **`neon-edge` and `xray` called `p.edge()` twice** — `Math.max(p.edge(),
+   p.edge())`, which always returns the same value. A Sobel is six neighbour
+   reads; this did twelve.
+4. **`pixelPass` allocated a ten-property object with four closures per pixel** —
+   ~130 000 objects and ~650 000 functions per frame. One view object is now
+   mutated per pixel and `edge()` reads mutable `vx`/`vy`, because a closure
+   created once cannot capture a changing loop variable. This is what took `xray`
+   from 40 to 19 ms.
+
+**Correctness was checked, not assumed.** `.diag/fx-hash.mjs` fingerprints every
+effect at three times; after these changes **only `glow-up` differs**, and that
+difference is verified to be the same look: its post-reveal mean frame saturation
+measures 0.975, matching the old build. Two things the fingerprint caught that
+eyeballing would not have:
+
+- `x * (1 / (pw - 1))` is **not** bit-identical to `x / (pw - 1)`, and the sampling
+  effects truncate that value when they pick a pixel — so a "harmless" reciprocal
+  moved real output in `heat-haze`, `shockwave` and `displace`.
+- the old code applied saturation **twice** (a CSS filter and the pass), so the
+  visible result was the *product*. My first version added them, which changed the
+  look. The product also had to be clamped at 1.4: a `saturate()` filter cannot
+  boost past full chroma, so an unclamped 2.66 made the reveal more saturated than
+  the original.
+
+**A guard so this cannot creep back:** `scripts/effect-budget.mjs` drives the real
+`draw()` at 1920 and fails if any effect exceeds **30 ms** — deliberately under
+the 33.3 ms frame time, because `draw()` is not the only thing in a frame, and a
+budget set exactly at the limit lets a doubling regression pass. It runs in CI
+beside the pixel tests. Its own mutants (reinstating the per-pixel `sin`, the
+double `edge()`, the full-frame saturate, the full-res blur) are all caught.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

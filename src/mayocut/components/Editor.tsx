@@ -89,6 +89,7 @@ import {
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
 import { gifSpanMs } from "../export-plan";
+import { MIN_TIMER_MS, systemClock } from "../clock";
 import {
   showPreparingBadge,
   STALL_CAUSE_TEXT,
@@ -459,7 +460,7 @@ export function Editor({
     eng.onPlayingChange = (v) => setPlaying(v);
     eng.onBufferingChange = (v) => {
       setBuffering(v);
-      setWaitStartedAt(v ? performance.now() : null);
+      setWaitStartedAt(v ? systemClock.nowNs() : null);
     };
     eng.onStall = (cause) => setLastStallCause(cause);
     eng.onStallEnd = () => {
@@ -2287,8 +2288,12 @@ export function Editor({
    */
   useEffect(() => {
     if (waitStartedAt === null) return;
-    const id = window.setInterval(() => setBadgeClock(performance.now()), 90);
-    setBadgeClock(performance.now());
+    // The badge only needs to ask "has enough time passed", and the threshold is
+    // compared in nanoseconds. A timer can never fire faster than a millisecond,
+    // so re-reading the clock on the shortest interval the platform will honour
+    // is the finest the badge can be — MIN_TIMER_MS, not an arbitrary 90 ms.
+    const id = window.setInterval(() => setBadgeClock(systemClock.nowNs()), MIN_TIMER_MS);
+    setBadgeClock(systemClock.nowNs());
     return () => window.clearInterval(id);
   }, [waitStartedAt]);
 

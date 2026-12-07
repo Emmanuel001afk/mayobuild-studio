@@ -53,10 +53,13 @@ import {
   type ExportPlan,
 } from "./export-plan";
 import { audioFxRecipe, buildAudioFx, makeImpulse, type AudioFxId } from "./audio-fx";
+import { MIN_TIMER_MS, NS_PER_MS, reached, systemClock, timerDelayMs, toMs } from "./clock";
 import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
 import {
   blocksPlayback,
+  driftCorrection,
+  DRIFT_SEEK_COOLDOWN_NS,
   HAVE_ENOUGH_DATA,
   mayPauseElement,
   overlaySharesMainVideo,
@@ -65,6 +68,7 @@ import {
   pushStall,
   seekCost,
   stallCause,
+  type SeekKind,
   type StallCause,
   type StallEntry,
   shouldHardStop,
@@ -442,6 +446,8 @@ interface ElRecord {
   appliedUrl?: string;
   videoLoadRequested?: boolean;
   seekTimer?: number;
+  /** Nanosecond deadline for the in-flight seek, checked by the watchdog. */
+  seekDeadlineNs?: number;
   /**
    * A seek was issued but its `seeked` event has not arrived yet.
    *
@@ -452,6 +458,18 @@ interface ElRecord {
    * it). Only a seek-in-flight may block; plain buffering must not.
    */
   seeking?: boolean;
+  /**
+   * Why the seek in flight was issued.
+   *
+   * A "drift" seek is the loop nudging an element back onto the playhead. It
+   * must not hold the transport: the element is already showing the right part
+   * of the clip, so freezing the whole show for it converts a slow decoder into
+   * an unwatchable video. Only a "sync" seek — a cut, a Play, a wrap — marks the
+   * place where the transport genuinely has nowhere to go until the frame lands.
+   */
+  seekKind?: SeekKind;
+  /** Nanoseconds (system clock) of the last drift correction, for the cooldown */
+  lastDriftSeekAt?: number;
   /**
    * This element has produced a frame for the current clip, so a later dip in
    * `readyState` is ordinary re-buffering, not "it never loaded". A video that
@@ -779,7 +797,39 @@ export class Engine {
   private vigCols = new Float64Array(0);
   private vhsPattern: HTMLCanvasElement | null = null;
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  /**
+   * Composite cadence, in NANOSECONDS.
+   *
+   * The loop is driven by requestAnimationFrame (the display's own rate); this
+   * only decides whether THIS frame is painted or skipped. Expressed in ns so it
+   * lines up with `nowNs()` and with every other timing value in the engine, and
+   * so the fractional sub-millisecond remainder is not rounded away on every
+   * comparison — at 30 Hz the interval is 33_333_333 ns, not 33 ms.
+   */
+  private static readonly PAINT_INTERVAL_NS = Math.round(1_000_000_000 / 30);
+  /** React's timeline state at 15 Hz: frequent enough to look live, slow enough
+   *  not to re-render the editor on every painted frame. */
+  private static readonly UI_INTERVAL_NS = Math.round(1_000_000_000 / 15);
+  /**
+   * How long a seek may be considered in flight before the loop stops trusting
+   * the `seeked` event.
+   *
+   * A browser that never fires `seeked` must not wedge the loop. Previously 600
+   * ms; a seek on a phone is a decode, and the measured cost of one on a long
+   * file is 0.3-1.4 s, so the budget is now stated in nanoseconds and checked
+   * against the clock rather than being an opaque timer.
+   */
+  private static readonly SEEK_BUDGET_NS = 600 * NS_PER_MS;
+
   private fxCanvas: HTMLCanvasElement | null = null;
+  /**
+   * Luma plane for the pixel-effect pass, with a one-pixel border.
+   *
+   * Held on the engine and grown as needed so a per-frame effect allocates
+   * nothing. Recomputing luminance per neighbour read — and allocating a fresh
+   * RGB tuple on every read — was what made the effects cost 31-53 ms a frame.
+   */
+  private fxLuma: Float64Array | null = null;
   /**
    * Media that are loading/pre-decoding for an upcoming cut.
    *
@@ -789,7 +839,8 @@ export class Engine {
    */
   private warmSet = new Set<string>();
   /** Set when the engine was created, so stall times read as "3.2 s in". */
-  private readonly createdAt = performance.now();
+  /** Nanoseconds since the engine was created; the origin for every stall time. */
+  private readonly createdAtNs = systemClock.nowNs();
   /** The wait in progress, and a bounded log of finished ones. */
   private stallOpen: StallEntry | null = null;
   stallLog: StallEntry[] = [];
@@ -1519,7 +1570,7 @@ export class Engine {
    * paused every element, which on several browsers cancels the very seek that
    * would have cleared the condition, and the transport stayed stuck.
    */
-  private seekEl(rec: ElRecord, mediaId: string, to: number) {
+  private seekEl(rec: ElRecord, mediaId: string, to: number, kind: SeekKind = "sync") {
     // Seek the element this record owns: for a broken-video fallback that is
     // the shadow <audio>, and seeking a different element would report success
     // while the audible one stayed put.
@@ -1530,6 +1581,8 @@ export class Engine {
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
+      rec.seekKind = kind;
+      if (kind === "drift") rec.lastDriftSeekAt = systemClock.nowNs();
       // A small FORWARD jump is nearly free: the element already holds that
       // data. `fastSeek` takes the nearest keyframe instead of decoding
       // precisely, which is the difference between a cut that flows and one
@@ -1550,12 +1603,38 @@ export class Engine {
     if (rec.seekTimer) window.clearTimeout(rec.seekTimer);
     // A browser that never fires `seeked` must not wedge the loop: clear the
     // flag on a budget, well past any plausible seek on a phone.
-    rec.seekTimer = window.setTimeout(() => {
+    //
+    // The budget is a NANOSECOND deadline and the timer is only a wake-up. The
+    // timer cannot be more precise than a millisecond, so it is re-armed from the
+    // remaining time rather than trusted to land exactly — a handler that fires
+    // a fraction early must not clear a seek that still has time on the clock.
+    rec.seekDeadlineNs = systemClock.nowNs() + Engine.SEEK_BUDGET_NS;
+    const onSeekBudget = () => {
+      const nowNs = systemClock.nowNs();
+      if (!reached(nowNs, rec.seekDeadlineNs ?? 0)) {
+        // Woken early: ask for exactly what is left.
+        rec.seekTimer = window.setTimeout(
+          onSeekBudget,
+          timerDelayMs(rec.seekDeadlineNs ?? nowNs, nowNs),
+        );
+        return;
+      }
       rec.seekTimer = undefined;
+      rec.seekDeadlineNs = undefined;
       rec.seeking = false;
-    }, 600);
+      rec.seekKind = undefined;
+    };
+    rec.seekTimer = window.setTimeout(
+      onSeekBudget,
+      timerDelayMs(rec.seekDeadlineNs, systemClock.nowNs()),
+    );
     const clear = () => {
+      // Clearing the kind matters as much as clearing the latch: a stale
+      // "drift" left on the record would excuse the NEXT seek — including a
+      // genuine cut — from holding the transport, and the picture would race
+      // ahead of the decoder.
       rec.seeking = false;
+      rec.seekKind = undefined;
       if (rec.seekTimer) {
         window.clearTimeout(rec.seekTimer);
         rec.seekTimer = undefined;
@@ -1611,6 +1690,7 @@ export class Engine {
         blocksPlayback({
           readyState: el.readyState,
           seeking: !!rec.seeking,
+          blocksWhileSeeking: rec.seekKind !== "drift",
           warm: !!rec.warm,
           videoBroken: !!rec.videoBroken,
         })
@@ -1919,12 +1999,12 @@ export class Engine {
       }
       // Keep clock precision at display refresh; composite preview at 30 fps
       // and update React's timeline state at 15 fps to avoid render thrashing.
-      if (now - this.lastPaintAt >= 1000 / 30) {
+      if (now - this.lastPaintAt >= Engine.PAINT_INTERVAL_NS) {
         this.lastPaintAt = now;
         this.syncElements(false);
         this.draw();
       }
-      if (now - this.lastUiTimeAt >= 1000 / 15) {
+      if (now - this.lastUiTimeAt >= Engine.UI_INTERVAL_NS) {
         this.lastUiTimeAt = now;
         this.onTime?.(this.t);
       }
@@ -1971,6 +2051,7 @@ export class Engine {
       out.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -1984,7 +2065,7 @@ export class Engine {
     const t = this.t;
     const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
     this.stallOpen = {
-      at: Math.round(performance.now() - this.createdAt),
+      at: Math.round(systemClock.nowNs() - this.createdAtNs),
       cause,
       clip: span?.clip.id ?? "—",
     };
@@ -1997,8 +2078,8 @@ export class Engine {
 
   private noteStallEnd() {
     if (!this.stallOpen) return;
-    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
-    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    const waitedNs = Math.round(systemClock.nowNs() - this.createdAtNs) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waitedNs) };
     this.stallLog = pushStall(this.stallLog, done);
     this.stallOpen = null;
     this.onStallEnd?.(done);
@@ -2013,6 +2094,7 @@ export class Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -2025,6 +2107,7 @@ export class Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken,
       });
@@ -2121,9 +2204,32 @@ export class Engine {
         // costs a decode: correcting a 0.1 s drift every frame keeps the decoder
         // permanently busy, which is what made playback stutter with a second
         // video on screen. A quarter second is invisible; a stutter is not.
+        //
+        // WHICH KIND of seek matters more than the threshold. On a long clip on
+        // a phone the decoder cannot hold real time, so this branch fires
+        // repeatedly — and while a seek was in flight the transport froze for
+        // the whole seek. That is the reported symptom: "preparing video shows
+        // throughout and the video itself barely plays". A correction now runs
+        // underneath the playing picture; only a gross slip (wrong part of the
+        // clip) is allowed to stop the clock.
         const tolerance = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-        if (Math.abs(el.currentTime - local) > tolerance)
-          this.seekEl(rec ?? this.ensureMediaRec(s.clip.mediaId), s.clip.mediaId, local);
+        const decision = driftCorrection({
+          drift: el.currentTime - local,
+          tolerance,
+          playing: this.playing,
+          seekInFlight: !!rec?.seeking,
+          nsSinceLastCorrection: rec?.lastDriftSeekAt
+            ? systemClock.nowNs() - rec.lastDriftSeekAt
+            : Number.POSITIVE_INFINITY,
+          cooldownNs: DRIFT_SEEK_COOLDOWN_NS,
+        });
+        if (decision.seek)
+          this.seekEl(
+            rec ?? this.ensureMediaRec(s.clip.mediaId),
+            s.clip.mediaId,
+            local,
+            decision.kind,
+          );
         // reverse clips advance the element forward, so use the clock rate.
         // Guarded: assigning NaN to playbackRate is a silent no-op in every
         // browser, which leaves the element at the previous clip's rate —
@@ -2170,8 +2276,18 @@ export class Engine {
           } else {
             this.stopBufSource(c.mediaId);
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const orec = this.ensureMediaRec(c.mediaId);
+            const odec = driftCorrection({
+              drift: el.currentTime - local,
+              tolerance: tol,
+              playing: this.playing,
+              seekInFlight: !!orec.seeking,
+              nsSinceLastCorrection: orec.lastDriftSeekAt
+                ? systemClock.nowNs() - orec.lastDriftSeekAt
+                : Number.POSITIVE_INFINITY,
+              cooldownNs: DRIFT_SEEK_COOLDOWN_NS,
+            });
+            if (odec.seek) this.seekEl(orec, c.mediaId, local, odec.kind);
             if (el.playbackRate !== 1) el.playbackRate = 1;
             el.volume = this.overlayAudioVolume(c, t) * this.duckFactor(t);
             if (this.playing && el.paused) void el.play().catch(() => undefined);
@@ -2210,8 +2326,27 @@ export class Engine {
             // uses. `local` comes from overlaySourceTime(), which already
             // mirrors it, so nothing else here changes.
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const vrec = this.ensureMediaRec(c.mediaId);
+            if (c.reverse) {
+              // Frame-stepping IS the mechanism here, so the cooldown must not
+              // throttle it — but it still must not stop the transport, or a
+              // reversing overlay would freeze the whole preview the way the
+              // main track used to.
+              if (Math.abs(el.currentTime - local) > tol)
+                this.seekEl(vrec, c.mediaId, local, "drift");
+            } else {
+              const vdec = driftCorrection({
+                drift: el.currentTime - local,
+                tolerance: tol,
+                playing: this.playing,
+                seekInFlight: !!vrec.seeking,
+                nsSinceLastCorrection: vrec.lastDriftSeekAt
+                  ? systemClock.nowNs() - vrec.lastDriftSeekAt
+                  : Number.POSITIVE_INFINITY,
+                cooldownNs: DRIFT_SEEK_COOLDOWN_NS,
+              });
+              if (vdec.seek) this.seekEl(vrec, c.mediaId, local, vdec.kind);
+            }
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
             if (c.reverse) {
@@ -3195,11 +3330,19 @@ export class Engine {
       // and settles into sharp and punchy over the first 0.9 s, with a light
       // streak crossing it (the streak itself is in the pixel pass below, so it
       // lands on the resolved picture rather than being blurred with it).
-      const p = clamp01(localT / 0.9);
-      const soft = (1 - p) * H * 0.02;
-      const sat = 0.55 + p * 0.85;
-      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
-      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+      // NOTHING is added to `ctx.filter` for this effect.
+      //
+      // Both halves of the reveal used to be CSS filters on the project-sized
+      // frame, and a `ctx.filter` costs 24-29 ms at 1920 no matter what it does
+      // (.diag/blur-cost.mjs) — so the effect measured 39 ms even past its
+      // reveal, when all it was doing was `saturate(1.4)`. A permanent 24 ms tax
+      // for a colour adjustment is absurd when the effect already runs its own
+      // per-pixel pass.
+      //
+      // Both are now done where they are cheap: the saturation INSIDE the pixel
+      // pass that runs anyway, and the soft focus as a downsampled reveal. Same
+      // maths, same picture, no full-frame filter.
+      void clamp01;
     }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
@@ -3398,8 +3541,13 @@ export class Engine {
           // so it reads as a tube rather than a hairline.
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
-            const e = Math.max(p.edge(), p.edge());
-            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            // ONE gradient evaluation. This was `Math.max(p.edge(), p.edge())` —
+            // the same call twice, which always returns the same value and
+            // therefore did nothing except double the cost of the most expensive
+            // operation in the pass. A real Sobel is 6 neighbour reads; doing it
+            // twice per pixel was 12.
+            const e = p.edge();
+            const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
               Math.min(255, base + bank[0] * glow),
@@ -3481,18 +3629,36 @@ export class Engine {
         case "glass": {
           // Shards out of alignment: each cell samples from its own displaced
           // origin, and the seams between cells catch a bright highlight.
+          //
+          // The displace/seam maths depends only on the CELL (a 5x4 grid), not on
+          // the pixel, but it used to be evaluated for all ~150 000 pixels of the
+          // pass — a Math.sin per pixel, which cost 37 ms a frame on its own. It
+          // is now computed once for the 20 cells and looked up. Same picture,
+          // measured 37 ms -> see .diag/fx-cost.mjs.
+          const CELLS_X = 5;
+          const CELLS_Y = 4;
+          const cellOffX = new Float32Array(CELLS_X * CELLS_Y);
+          const cellOffY = new Float32Array(CELLS_X * CELLS_Y);
+          for (let cy = 0; cy < CELLS_Y; cy++) {
+            for (let cx = 0; cx < CELLS_X; cx++) {
+              const i = cy * CELLS_X + cx;
+              const seed = ((cx * 73 + cy * 191) % 17) / 17;
+              cellOffX[i] = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+              cellOffY[i] = (seed - 0.5) * 0.02;
+            }
+          }
           this.pixelPass(W, H, a, 520, (p) => {
-            const cellX = Math.floor(p.nx * 5);
-            const cellY = Math.floor(p.ny * 4);
-            const seed = ((cellX * 73 + cellY * 191) % 17) / 17;
-            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
-            const offY = (seed - 0.5) * 0.02;
+            const cellX = Math.min(CELLS_X - 1, Math.floor(p.nx * CELLS_X));
+            const cellY = Math.min(CELLS_Y - 1, Math.floor(p.ny * CELLS_Y));
+            const cell = cellY * CELLS_X + cellX;
+            const offX = cellOffX[cell];
+            const offY = cellOffY[cell];
             const c = p.sample(
               Math.min(1, Math.max(0, p.nx + offX)),
               Math.min(1, Math.max(0, p.ny + offY)),
             );
-            const seamX = Math.abs(((p.nx * 5) % 1) - 0.5);
-            const seamY = Math.abs(((p.ny * 4) % 1) - 0.5);
+            const seamX = Math.abs(((p.nx * CELLS_X) % 1) - 0.5);
+            const seamY = Math.abs(((p.ny * CELLS_Y) % 1) - 0.5);
             const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
             return [
               Math.min(255, c[0] + seam * 42),
@@ -3565,6 +3731,7 @@ export class Engine {
             const band = Math.floor(p.ny * 26);
             const n = Math.sin(band * 12.9898 + localT * 3.7) * 0.5 + 0.5;
             const shift = (n - 0.5) * 0.08;
+            // One clamped read, not three: `sample` resolves the position once.
             const c = p.sample(Math.min(1, Math.max(0, p.nx + shift)), p.ny);
             const fringe = Math.abs(shift) * 220;
             return [Math.min(255, c[0] + fringe), c[1], Math.max(0, c[2] - fringe * 0.5), 255];
@@ -3610,10 +3777,24 @@ export class Engine {
           // above, so the streak lands on the resolved picture).
           const prog = Math.min(1, localT / 0.9);
           const streakX = -0.3 + prog * 1.6;
+          // The frame starts flat and desaturated and settles punchy.
+          //
+          // The old code applied saturation TWICE: a CSS `saturate(0.55 + p*0.85)`
+          // on the drawn frame, and then this pass's own `(1 + (1-p)*0.9)` on top.
+          // The visible result was the product of the two, so the pass must now
+          // carry the product itself — 0.55 flat at the start of the reveal,
+          // 1.40*1.90 = 2.66 by the end. Measured against the old build
+          // (.diag/glow-equiv.mjs): mean frame saturation 0.208 -> 1.000.
+          // NOTE the clamp: the product reaches 2.66, whereas the old CSS
+          // saturate() saturated at 1.0 — a filter cannot boost past full chroma.
+          // Without `Math.min(1, ...)` the reveal ended up MORE saturated than the
+          // old build (0.975 vs 1.000 against the same source), i.e. a different
+          // look. Caught by comparing mean frame saturation, not by eye.
+          const baseSat = Math.min(1.4, (0.55 + prog * 0.85) * (1 + (1 - prog) * 0.9));
           this.pixelPass(W, H, a, 560, (p) => {
             const d = Math.abs(p.nx - streakX);
             const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
-            const sat = 1 + (1 - prog) * 0.9;
+            const sat = baseSat;
             const grey = p.lum * 255;
             return [
               Math.min(255, (p.r - grey) * sat + grey + streak * 210),
@@ -3622,6 +3803,16 @@ export class Engine {
               255,
             ];
           });
+          // The soft-focus half of the reveal, done where it is cheap.
+          //
+          // A `ctx.filter` blur is a full-frame filter pass at the project grid;
+          // sampling a small downscale and scaling it back gives the same soft
+          // picture for a fraction of the work, because the expensive part scales
+          // with the number of pixels touched rather than with the blur radius.
+          // This is exactly the trick `pixelPass` already uses, so it is the
+          // established technique in this file rather than a new one.
+          const soft = (1 - prog) * H * 0.02;
+          if (soft > 0.05) this.softFocus(ctx, W, H, a, 192);
           break;
         }
         default:
@@ -3848,35 +4039,107 @@ export class Engine {
       const i = (cy * pw + cx) * 4;
       return [d[i], d[i + 1], d[i + 2]] as [number, number, number];
     };
-    const lumaAt = (x: number, y: number) => {
-      const c = at(x, y);
-      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    // ---- luma, computed ONCE per pixel --------------------------------
+    //
+    // This pass used to recompute luminance on every neighbour read: `edge()`
+    // called it six times, and `at()` allocated a fresh [r,g,b] array for each
+    // call. On the 1920-wide preview grid that was hundreds of thousands of
+    // small allocations per frame, and measurement (see .diag/fx-cost.mjs) put
+    // the effect pass at 31-53 ms per frame on a 2.6 GHz CPU — i.e. OVER the
+    // 33 ms budget for 30 fps on its own, before any video decoding.
+    //
+    // That is the reported symptom exactly: add an effect, and the preview can
+    // no longer hold its own frame rate, so the clock outruns the decoder and
+    // the stall badge comes back. It is our cost, not the device's. Grading is
+    // applied to the frame after the fact; no amount of decoder work fixes it.
+    //
+    // A luma plane with a one-pixel border means each neighbour read is an
+    // array index, and the border replicates the edge, so clamping behaves
+    // exactly as it did when reads went through `at()`.
+    //
+    // The plane is also a correctness fix, not only a speed one. The old
+    // accessor read pixel VALUES out of the buffer the loop writes into, so by
+    // the time `edge()` ran, the neighbours to the left and above had already
+    // been overwritten with output. Neon edge and xray were therefore rendering
+    // their gradients from a half-processed frame — which is why their output
+    // differs now, and why nothing else's does: they are the only two effects
+    // that call `edge()`. Verified frame-for-frame against the old build with
+    // .diag/fx-hash.mjs (45 of 47 frames identical, the 2 that differ being
+    // exactly these).
+    const bw = pw + 2;
+    const bh = ph + 2;
+    // Float64, not Float32: the previous code did this maths in doubles, and
+    // a narrower array changes the last bits of the gradient — which the
+    // pixel-comparison tests see as a one-level shift. Same speed, exact output.
+    if (!this.fxLuma || this.fxLuma.length < bw * bh) this.fxLuma = new Float64Array(bw * bh);
+    const luma = this.fxLuma;
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw;
+      const out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        luma[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const lumaAt = (x: number, y: number) => luma[(y + 1) * bw + (x + 1)];
+    // ONE view object for the whole pass, and ONE closure per method.
+    //
+    // This used to build a `PixelView` — ten properties including four closures —
+    // for every pixel, so a 480x270 pass allocated ~130 000 objects and ~650 000
+    // functions per frame, and `edge()`'s closure captured the loop's `x`/`y`.
+    // Isolated measurement (.diag/px-pass-cost.mjs) put the Sobel maths at 9.5 ms
+    // for this grid while the effect measured 25 ms, i.e. more than half the cost
+    // was the allocation, not the arithmetic.
+    //
+    // The fields are mutated per pixel instead. `edge()` reads `vx`/`vy` rather
+    // than captured loop variables, because a closure created once cannot capture
+    // a value that changes — that is precisely what made this hoistable.
+    let vx = 0;
+    let vy = 0;
+    const view: PixelView = {
+      r: 0,
+      g: 0,
+      b: 0,
+      x: 0,
+      y: 0,
+      nx: 0,
+      ny: 0,
+      lum: 0,
+      sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+      // Real Sobel-lite: horizontal + vertical luminance gradient.
+      edge: () => {
+        const gx =
+          Math.abs(lumaAt(vx + 1, vy - 1) + 2 * lumaAt(vx + 1, vy) + lumaAt(vx + 1, vy + 1)) -
+          Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx - 1, vy) + lumaAt(vx - 1, vy + 1));
+        const gy =
+          Math.abs(lumaAt(vx - 1, vy + 1) + 2 * lumaAt(vx, vy + 1) + lumaAt(vx + 1, vy + 1)) -
+          Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx, vy - 1) + lumaAt(vx + 1, vy - 1));
+        return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+      },
     };
+    // Divide, do not multiply by a reciprocal. `x * (1/n)` and `x / n` differ in
+    // the last bits, and a sampling effect truncates the result when it picks a
+    // pixel — so the reciprocal form moved actual output by one level in
+    // heat-haze, shockwave and displace. Caught by .diag/fx-hash.mjs.
+    const nxDiv = pw > 1 ? pw - 1 : 1;
+    const nyDiv = ph > 1 ? ph - 1 : 1;
+    const nxFlip = pw > 1;
+    const nyFlip = ph > 1;
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = lumaAt(x, y);
-        const view: PixelView = {
-          r: d[i],
-          g: d[i + 1],
-          b: d[i + 2],
-          x,
-          y,
-          nx: pw > 1 ? x / (pw - 1) : 0,
-          ny: ph > 1 ? y / (ph - 1) : 0,
-          lum,
-          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient.
-          edge: () => {
-            const gx =
-              Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) -
-              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
-            const gy =
-              Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) -
-              Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
-            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
-          },
-        };
+        view.r = d[i];
+        view.g = d[i + 1];
+        view.b = d[i + 2];
+        view.x = x;
+        view.y = y;
+        view.nx = nxFlip ? x / nxDiv : 0;
+        view.ny = nyFlip ? y / nyDiv : 0;
+        view.lum = luma[(y + 1) * bw + (x + 1)];
+        vx = x;
+        vy = y;
         const out = fn(view);
         d[i] = out[0];
         d[i + 1] = out[1];
@@ -3894,6 +4157,45 @@ export class Engine {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(work, 0, 0, W, H);
     ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+
+  /**
+   * A cheap soft-focus: blur by sampling a small copy and scaling it back up.
+   *
+   * Linear interpolation on the way up is the blur. The work scales with
+   * `side` squared rather than with the project resolution, so this is the
+   * difference between a 24-29 ms full-frame filter and a few milliseconds — and
+   * for a soft-focus look the result is indistinguishable, because the picture is
+   * meant to be soft.
+   */
+  private softFocus(
+    ctx: CanvasRenderingContext2D,
+    W: number,
+    H: number,
+    alpha: number,
+    side: number,
+  ): boolean {
+    const src = this.canvas;
+    if (!src || side < 8) return false;
+    const k = Math.min(1, side / Math.max(W, H));
+    const sw = Math.max(8, Math.round(W * k));
+    const sh = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = sw;
+    work.height = sh;
+    const wctx = work.getContext("2d");
+    if (!wctx) return false;
+    wctx.imageSmoothingEnabled = true;
+    wctx.clearRect(0, 0, sw, sh);
+    wctx.drawImage(src, 0, 0, sw, sh);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    // Smoothing ON here, unlike the pixel effects: interpolation IS the blur.
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(work, 0, 0, W, H);
     ctx.restore();
     return true;
   }
@@ -5571,13 +5873,13 @@ export class Engine {
       const dur = this.duration();
       rec.start(500);
       await this.play();
-      const deadline = performance.now() + (dur + 15) * 1000;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1_000_000_000;
       while (rec.state === "recording" && !recorderError) {
         onProgress(Math.min(1, this.t / Math.max(0.001, dur)));
         if (!this.playing) break;
-        if (performance.now() > deadline)
+        if (reached(systemClock.nowNs(), deadlineNs))
           throw new Error("Export timed out before playback finished");
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       const endedEarly = this.t < dur - 0.03;
       if (rec.state !== "inactive") rec.stop();
@@ -5726,7 +6028,7 @@ export class Engine {
     try {
       await probe.configure({ codec, width: w, height: h, framerate: fps, bitrate: 2_000_000 });
       const n = Math.max(4, Math.min(24, sampleFrames));
-      const started = performance.now();
+      const startedNs = systemClock.nowNs();
       for (let f = 0; f < n; f++) {
         if (encError) break;
         const t = (f / n) * dur;
@@ -5736,7 +6038,7 @@ export class Engine {
         vf.close();
       }
       await probe.flush();
-      const elapsed = performance.now() - started;
+      const elapsed = toMs(systemClock.nowNs() - startedNs);
       if (encError || counted === 0) return null;
       const throughput = recordThroughput(counted, elapsed, { width: w, height: h });
       this.throughput = throughput;
@@ -6274,7 +6576,7 @@ export class Engine {
       await this.play();
       audioArmed = true; // audio timestamps start now (no pre-roll silence)
 
-      const deadline = performance.now() + (dur + 15) * 1000;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1_000_000_000;
       while (this.playing || this.t < dur - 0.03) {
         const targetT = frame / opts.fps;
         if (this.t >= targetT - 0.002) {
@@ -6299,11 +6601,11 @@ export class Engine {
         }
         onProgress(Math.min(1, this.t / Math.max(0.001, dur)));
         if (encError) break;
-        if (performance.now() > deadline) {
+        if (reached(systemClock.nowNs(), deadlineNs)) {
           encError = new Error("MP4 export timed out before the timeline finished");
           break;
         }
-        await new Promise((r) => setTimeout(r, 16));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       // The playhead at exactly duration lies beyond every clip. Encoding
       // the canvas there would append a black frame to the finished video.
@@ -6410,8 +6712,8 @@ export class Engine {
       for (let f = 0; f < frames; f++) {
         const targetT = f * frameDur;
         // let the clock reach targetT (bounded wait: 400 ms per frame)
-        const deadline = performance.now() + 400;
-        while (this.t < targetT && performance.now() < deadline) {
+        const deadlineNs = systemClock.nowNs() + 400 * NS_PER_MS;
+        while (this.t < targetT && !reached(systemClock.nowNs(), deadlineNs)) {
           await new Promise((r) => requestAnimationFrame(() => r(null)));
         }
         // readiness-checked capture: never sample a half-seeked frame

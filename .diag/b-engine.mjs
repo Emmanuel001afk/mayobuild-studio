@@ -5608,6 +5608,31 @@ function buildAudioFx(ctx, id, opts = {}) {
   return { input: inputGain, output: out, rate: recipe.rate, nodes };
 }
 
+// src/mayocut/clock.ts
+var NS_PER_MS = 1e6;
+var MIN_TIMER_MS = 1;
+var systemClock = {
+  nowNs() {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now() * NS_PER_MS;
+    }
+    return Date.now() * NS_PER_MS;
+  }
+};
+function toMs(ns) {
+  return Math.round(ns / NS_PER_MS);
+}
+function timerDelayMs(deadlineNs, nowNs) {
+  const remainingNs = deadlineNs - nowNs;
+  if (!Number.isFinite(remainingNs)) return MIN_TIMER_MS;
+  if (remainingNs <= 0) return MIN_TIMER_MS;
+  return Math.max(MIN_TIMER_MS, Math.ceil(remainingNs / NS_PER_MS));
+}
+function reached(nowNs, deadlineNs) {
+  if (!Number.isFinite(nowNs) || !Number.isFinite(deadlineNs)) return false;
+  return nowNs >= deadlineNs;
+}
+
 // src/mayocut/hsl.ts
 var HSL_BANDS = [
   { id: "red", name: "Red", center: 0, swatch: "#ef4444" },
@@ -5727,9 +5752,25 @@ function applyHsl(d, set) {
 var HAVE_CURRENT_DATA = 2;
 function blocksPlayback(s) {
   if (s.videoBroken) return false;
-  if (s.seeking) return true;
+  if (s.seeking) return s.blocksWhileSeeking !== false;
   if (s.readyState >= HAVE_CURRENT_DATA) return false;
   return !s.warm;
+}
+var DRIFT_SEEK_COOLDOWN_MS = 900;
+var DRIFT_SEEK_COOLDOWN_NS = DRIFT_SEEK_COOLDOWN_MS * NS_PER_MS;
+var DRIFT_RESYNC_SECONDS = 1.5;
+function driftCorrection(input) {
+  const none = { seek: false, kind: "drift" };
+  if (!Number.isFinite(input.drift)) return none;
+  const abs = Math.abs(input.drift);
+  if (abs <= input.tolerance) return none;
+  if (abs > DRIFT_RESYNC_SECONDS) return { seek: true, kind: "sync" };
+  if (!input.playing) return { seek: true, kind: "sync" };
+  if (input.seekInFlight) return none;
+  const cooldown = input.cooldownNs ?? DRIFT_SEEK_COOLDOWN_NS;
+  const since = Number.isFinite(input.nsSinceLastCorrection) ? input.nsSinceLastCorrection : Number.POSITIVE_INFINITY;
+  if (since < cooldown) return none;
+  return { seek: true, kind: "drift" };
 }
 function shouldHardStop(states) {
   const relevant = states.filter((s) => !s.videoBroken);
@@ -5784,6 +5825,8 @@ function mayPauseElement(input) {
   if (warm.has(input.mediaId)) return false;
   return true;
 }
+var PREPARING_BADGE_DELAY_MS = 220;
+var PREPARING_BADGE_DELAY_NS = PREPARING_BADGE_DELAY_MS * NS_PER_MS;
 function seekCost(from, to, tolerance = 0.3) {
   if (!Number.isFinite(from) || !Number.isFinite(to))
     return { forward: false, expensive: true, needed: false };
@@ -5798,7 +5841,7 @@ function seekCost(from, to, tolerance = 0.3) {
 function stallCause(states) {
   const live = states.filter((s) => !s.videoBroken);
   if (!live.length) return "unknown";
-  if (live.some((s) => s.seeking)) return "seek";
+  if (live.some((s) => s.seeking && s.blocksWhileSeeking !== false)) return "seek";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA && !s.warm)) return "cold";
   if (live.some((s) => s.readyState < HAVE_CURRENT_DATA)) return "refill";
   return "unknown";
@@ -6468,7 +6511,38 @@ var Engine = class _Engine {
   vigCols = new Float64Array(0);
   vhsPattern = null;
   /** Scratch canvas for the per-pixel effect pass (allocated once, reused). */
+  /**
+   * Composite cadence, in NANOSECONDS.
+   *
+   * The loop is driven by requestAnimationFrame (the display's own rate); this
+   * only decides whether THIS frame is painted or skipped. Expressed in ns so it
+   * lines up with `nowNs()` and with every other timing value in the engine, and
+   * so the fractional sub-millisecond remainder is not rounded away on every
+   * comparison — at 30 Hz the interval is 33_333_333 ns, not 33 ms.
+   */
+  static PAINT_INTERVAL_NS = Math.round(1e9 / 30);
+  /** React's timeline state at 15 Hz: frequent enough to look live, slow enough
+   *  not to re-render the editor on every painted frame. */
+  static UI_INTERVAL_NS = Math.round(1e9 / 15);
+  /**
+   * How long a seek may be considered in flight before the loop stops trusting
+   * the `seeked` event.
+   *
+   * A browser that never fires `seeked` must not wedge the loop. Previously 600
+   * ms; a seek on a phone is a decode, and the measured cost of one on a long
+   * file is 0.3-1.4 s, so the budget is now stated in nanoseconds and checked
+   * against the clock rather than being an opaque timer.
+   */
+  static SEEK_BUDGET_NS = 600 * NS_PER_MS;
   fxCanvas = null;
+  /**
+   * Luma plane for the pixel-effect pass, with a one-pixel border.
+   *
+   * Held on the engine and grown as needed so a per-frame effect allocates
+   * nothing. Recomputing luminance per neighbour read — and allocating a fresh
+   * RGB tuple on every read — was what made the effects cost 31-53 ms a frame.
+   */
+  fxLuma = null;
   /**
    * Media that are loading/pre-decoding for an upcoming cut.
    *
@@ -6478,7 +6552,8 @@ var Engine = class _Engine {
    */
   warmSet = /* @__PURE__ */ new Set();
   /** Set when the engine was created, so stall times read as "3.2 s in". */
-  createdAt = performance.now();
+  /** Nanoseconds since the engine was created; the origin for every stall time. */
+  createdAtNs = systemClock.nowNs();
   /** The wait in progress, and a bounded log of finished ones. */
   stallOpen = null;
   stallLog = [];
@@ -7077,13 +7152,15 @@ var Engine = class _Engine {
    * paused every element, which on several browsers cancels the very seek that
    * would have cleared the condition, and the transport stayed stuck.
    */
-  seekEl(rec, mediaId, to) {
+  seekEl(rec, mediaId, to, kind = "sync") {
     const el = rec.videoBroken && rec.audioFallback ? rec.audioFallback : rec.el;
     if (el instanceof HTMLImageElement) return;
     const target = Math.max(0, to);
     if (!Number.isFinite(target)) return;
     try {
       rec.seeking = true;
+      rec.seekKind = kind;
+      if (kind === "drift") rec.lastDriftSeekAt = systemClock.nowNs();
       const cost = seekCost(el.currentTime, target);
       const fast = el;
       if (cost.forward && !cost.expensive && typeof fast.fastSeek === "function") {
@@ -7096,12 +7173,28 @@ var Engine = class _Engine {
       return;
     }
     if (rec.seekTimer) window.clearTimeout(rec.seekTimer);
-    rec.seekTimer = window.setTimeout(() => {
+    rec.seekDeadlineNs = systemClock.nowNs() + _Engine.SEEK_BUDGET_NS;
+    const onSeekBudget = () => {
+      const nowNs = systemClock.nowNs();
+      if (!reached(nowNs, rec.seekDeadlineNs ?? 0)) {
+        rec.seekTimer = window.setTimeout(
+          onSeekBudget,
+          timerDelayMs(rec.seekDeadlineNs ?? nowNs, nowNs)
+        );
+        return;
+      }
       rec.seekTimer = void 0;
+      rec.seekDeadlineNs = void 0;
       rec.seeking = false;
-    }, 600);
+      rec.seekKind = void 0;
+    };
+    rec.seekTimer = window.setTimeout(
+      onSeekBudget,
+      timerDelayMs(rec.seekDeadlineNs, systemClock.nowNs())
+    );
     const clear = () => {
       rec.seeking = false;
+      rec.seekKind = void 0;
       if (rec.seekTimer) {
         window.clearTimeout(rec.seekTimer);
         rec.seekTimer = void 0;
@@ -7155,6 +7248,7 @@ var Engine = class _Engine {
       if (blocksPlayback({
         readyState: el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       })) {
@@ -7417,12 +7511,12 @@ var Engine = class _Engine {
           return;
         }
       }
-      if (now - this.lastPaintAt >= 1e3 / 30) {
+      if (now - this.lastPaintAt >= _Engine.PAINT_INTERVAL_NS) {
         this.lastPaintAt = now;
         this.syncElements(false);
         this.draw();
       }
-      if (now - this.lastUiTimeAt >= 1e3 / 15) {
+      if (now - this.lastUiTimeAt >= _Engine.UI_INTERVAL_NS) {
         this.lastUiTimeAt = now;
         this.onTime?.(this.t);
       }
@@ -7467,6 +7561,7 @@ var Engine = class _Engine {
       out.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7479,7 +7574,7 @@ var Engine = class _Engine {
     const t = this.t;
     const span = mainSpans(this.project).find((s) => t >= s.start && t < s.end);
     this.stallOpen = {
-      at: Math.round(performance.now() - this.createdAt),
+      at: Math.round(systemClock.nowNs() - this.createdAtNs),
       cause,
       clip: span?.clip.id ?? "\u2014"
     };
@@ -7491,8 +7586,8 @@ var Engine = class _Engine {
   }
   noteStallEnd() {
     if (!this.stallOpen) return;
-    const waited = Math.round(performance.now() - this.createdAt) - this.stallOpen.at;
-    const done = { ...this.stallOpen, waited: Math.max(0, waited) };
+    const waitedNs = Math.round(systemClock.nowNs() - this.createdAtNs) - this.stallOpen.at;
+    const done = { ...this.stallOpen, waited: Math.max(0, waitedNs) };
     this.stallLog = pushStall(this.stallLog, done);
     this.stallOpen = null;
     this.onStallEnd?.(done);
@@ -7506,6 +7601,7 @@ var Engine = class _Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7518,6 +7614,7 @@ var Engine = class _Engine {
       states.push({
         readyState: rec.el.readyState,
         seeking: !!rec.seeking,
+        blocksWhileSeeking: rec.seekKind !== "drift",
         warm: !!rec.warm,
         videoBroken: !!rec.videoBroken
       });
@@ -7595,8 +7692,21 @@ var Engine = class _Engine {
         }
         const local = s.sourceTime;
         const tolerance = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-        if (Math.abs(el.currentTime - local) > tolerance)
-          this.seekEl(rec ?? this.ensureMediaRec(s.clip.mediaId), s.clip.mediaId, local);
+        const decision = driftCorrection({
+          drift: el.currentTime - local,
+          tolerance,
+          playing: this.playing,
+          seekInFlight: !!rec?.seeking,
+          nsSinceLastCorrection: rec?.lastDriftSeekAt ? systemClock.nowNs() - rec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+          cooldownNs: DRIFT_SEEK_COOLDOWN_NS
+        });
+        if (decision.seek)
+          this.seekEl(
+            rec ?? this.ensureMediaRec(s.clip.mediaId),
+            s.clip.mediaId,
+            local,
+            decision.kind
+          );
         {
           const rate = s.playbackRate;
           const safe = Number.isFinite(rate) && rate > 0 ? Math.min(16, rate) : 1;
@@ -7635,8 +7745,16 @@ var Engine = class _Engine {
           } else {
             this.stopBufSource(c.mediaId);
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const orec = this.ensureMediaRec(c.mediaId);
+            const odec = driftCorrection({
+              drift: el.currentTime - local,
+              tolerance: tol,
+              playing: this.playing,
+              seekInFlight: !!orec.seeking,
+              nsSinceLastCorrection: orec.lastDriftSeekAt ? systemClock.nowNs() - orec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+              cooldownNs: DRIFT_SEEK_COOLDOWN_NS
+            });
+            if (odec.seek) this.seekEl(orec, c.mediaId, local, odec.kind);
             if (el.playbackRate !== 1) el.playbackRate = 1;
             el.volume = this.overlayAudioVolume(c, t) * this.duckFactor(t);
             if (this.playing && el.paused) void el.play().catch(() => void 0);
@@ -7660,8 +7778,21 @@ var Engine = class _Engine {
               if (md > 0.05) local %= md;
             }
             const tol = hard ? 0.08 : this.playing ? 0.3 : 0.2;
-            if (Math.abs(el.currentTime - local) > tol)
-              this.seekEl(this.ensureMediaRec(c.mediaId), c.mediaId, local);
+            const vrec = this.ensureMediaRec(c.mediaId);
+            if (c.reverse) {
+              if (Math.abs(el.currentTime - local) > tol)
+                this.seekEl(vrec, c.mediaId, local, "drift");
+            } else {
+              const vdec = driftCorrection({
+                drift: el.currentTime - local,
+                tolerance: tol,
+                playing: this.playing,
+                seekInFlight: !!vrec.seeking,
+                nsSinceLastCorrection: vrec.lastDriftSeekAt ? systemClock.nowNs() - vrec.lastDriftSeekAt : Number.POSITIVE_INFINITY,
+                cooldownNs: DRIFT_SEEK_COOLDOWN_NS
+              });
+              if (vdec.seek) this.seekEl(vrec, c.mediaId, local, vdec.kind);
+            }
             el.playbackRate = Math.max(0.05, Math.min(16, c.speed ?? 1));
             el.volume = 0;
             if (c.reverse) {
@@ -8431,11 +8562,7 @@ var Engine = class _Engine {
       if (px > 0.05) filterCss = (filterCss + ` blur(${px}px)`).trim();
     }
     if (eff === "glow-up") {
-      const p = clamp014(localT / 0.9);
-      const soft = (1 - p) * H * 0.02;
-      const sat = 0.55 + p * 0.85;
-      if (soft > 0.05) filterCss = (filterCss + ` blur(${soft.toFixed(2)}px)`).trim();
-      filterCss = (filterCss + ` saturate(${sat.toFixed(2)})`).trim();
+      void clamp014;
     }
     if (blurPx > 0.05) filterCss = (filterCss + ` blur(${blurPx.toFixed(2)}px)`).trim();
     ctx.filter = filterCss || "none";
@@ -8589,8 +8716,8 @@ var Engine = class _Engine {
         case "neon-edge": {
           const bank = this.neonColour(localT);
           this.pixelPass(W, H, a, 480, (p) => {
-            const e = Math.max(p.edge(), p.edge());
-            const glow = e > 0.18 ? Math.min(1, (e - 0.18) * 2.4) : 0;
+            const e = p.edge();
+            const glow = e > 0.1 ? Math.min(1, (e - 0.1) * 3.2) : 0;
             const base = p.lum * 18;
             return [
               Math.min(255, base + bank[0] * glow),
@@ -8658,18 +8785,30 @@ var Engine = class _Engine {
           break;
         }
         case "glass": {
+          const CELLS_X = 5;
+          const CELLS_Y = 4;
+          const cellOffX = new Float32Array(CELLS_X * CELLS_Y);
+          const cellOffY = new Float32Array(CELLS_X * CELLS_Y);
+          for (let cy = 0; cy < CELLS_Y; cy++) {
+            for (let cx = 0; cx < CELLS_X; cx++) {
+              const i = cy * CELLS_X + cx;
+              const seed = (cx * 73 + cy * 191) % 17 / 17;
+              cellOffX[i] = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
+              cellOffY[i] = (seed - 0.5) * 0.02;
+            }
+          }
           this.pixelPass(W, H, a, 520, (p) => {
-            const cellX = Math.floor(p.nx * 5);
-            const cellY = Math.floor(p.ny * 4);
-            const seed = (cellX * 73 + cellY * 191) % 17 / 17;
-            const offX = (seed - 0.5) * 0.03 * (0.5 + 0.5 * Math.sin(localT * 1.4 + seed * 6));
-            const offY = (seed - 0.5) * 0.02;
+            const cellX = Math.min(CELLS_X - 1, Math.floor(p.nx * CELLS_X));
+            const cellY = Math.min(CELLS_Y - 1, Math.floor(p.ny * CELLS_Y));
+            const cell = cellY * CELLS_X + cellX;
+            const offX = cellOffX[cell];
+            const offY = cellOffY[cell];
             const c2 = p.sample(
               Math.min(1, Math.max(0, p.nx + offX)),
               Math.min(1, Math.max(0, p.ny + offY))
             );
-            const seamX = Math.abs(p.nx * 5 % 1 - 0.5);
-            const seamY = Math.abs(p.ny * 4 % 1 - 0.5);
+            const seamX = Math.abs(p.nx * CELLS_X % 1 - 0.5);
+            const seamY = Math.abs(p.ny * CELLS_Y % 1 - 0.5);
             const seam = Math.max(seamX, seamY) > 0.465 ? 1 : 0;
             return [
               Math.min(255, c2[0] + seam * 42),
@@ -8770,10 +8909,11 @@ var Engine = class _Engine {
         case "glow-up": {
           const prog = Math.min(1, localT / 0.9);
           const streakX = -0.3 + prog * 1.6;
+          const baseSat = Math.min(1.4, (0.55 + prog * 0.85) * (1 + (1 - prog) * 0.9));
           this.pixelPass(W, H, a, 560, (p) => {
             const d = Math.abs(p.nx - streakX);
             const streak = d < 0.12 ? (1 - d / 0.12) * (1 - prog) * 1.5 : 0;
-            const sat = 1 + (1 - prog) * 0.9;
+            const sat = baseSat;
             const grey = p.lum * 255;
             return [
               Math.min(255, (p.r - grey) * sat + grey + streak * 210),
@@ -8782,6 +8922,8 @@ var Engine = class _Engine {
               255
             ];
           });
+          const soft = (1 - prog) * H * 0.02;
+          if (soft > 0.05) this.softFocus(ctx, W, H, a, 192);
           break;
         }
         default:
@@ -8978,31 +9120,57 @@ var Engine = class _Engine {
       const i = (cy * pw + cx) * 4;
       return [d[i], d[i + 1], d[i + 2]];
     };
-    const lumaAt = (x, y) => {
-      const c = at(x, y);
-      return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+    const bw = pw + 2;
+    const bh = ph + 2;
+    if (!this.fxLuma || this.fxLuma.length < bw * bh) this.fxLuma = new Float64Array(bw * bh);
+    const luma = this.fxLuma;
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw;
+      const out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        luma[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const lumaAt = (x, y) => luma[(y + 1) * bw + (x + 1)];
+    let vx = 0;
+    let vy = 0;
+    const view2 = {
+      r: 0,
+      g: 0,
+      b: 0,
+      x: 0,
+      y: 0,
+      nx: 0,
+      ny: 0,
+      lum: 0,
+      sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
+      // Real Sobel-lite: horizontal + vertical luminance gradient.
+      edge: () => {
+        const gx = Math.abs(lumaAt(vx + 1, vy - 1) + 2 * lumaAt(vx + 1, vy) + lumaAt(vx + 1, vy + 1)) - Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx - 1, vy) + lumaAt(vx - 1, vy + 1));
+        const gy = Math.abs(lumaAt(vx - 1, vy + 1) + 2 * lumaAt(vx, vy + 1) + lumaAt(vx + 1, vy + 1)) - Math.abs(lumaAt(vx - 1, vy - 1) + 2 * lumaAt(vx, vy - 1) + lumaAt(vx + 1, vy - 1));
+        return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+      }
     };
+    const nxDiv = pw > 1 ? pw - 1 : 1;
+    const nyDiv = ph > 1 ? ph - 1 : 1;
+    const nxFlip = pw > 1;
+    const nyFlip = ph > 1;
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
         const i = (y * pw + x) * 4;
-        const lum = lumaAt(x, y);
-        const view2 = {
-          r: d[i],
-          g: d[i + 1],
-          b: d[i + 2],
-          x,
-          y,
-          nx: pw > 1 ? x / (pw - 1) : 0,
-          ny: ph > 1 ? y / (ph - 1) : 0,
-          lum,
-          sample: (u, v) => at(u * (pw - 1), v * (ph - 1)),
-          // Real Sobel-lite: horizontal + vertical luminance gradient.
-          edge: () => {
-            const gx = Math.abs(lumaAt(x + 1, y - 1) + 2 * lumaAt(x + 1, y) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x - 1, y) + lumaAt(x - 1, y + 1));
-            const gy = Math.abs(lumaAt(x - 1, y + 1) + 2 * lumaAt(x, y + 1) + lumaAt(x + 1, y + 1)) - Math.abs(lumaAt(x - 1, y - 1) + 2 * lumaAt(x, y - 1) + lumaAt(x + 1, y - 1));
-            return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
-          }
-        };
+        view2.r = d[i];
+        view2.g = d[i + 1];
+        view2.b = d[i + 2];
+        view2.x = x;
+        view2.y = y;
+        view2.nx = nxFlip ? x / nxDiv : 0;
+        view2.ny = nyFlip ? y / nyDiv : 0;
+        view2.lum = luma[(y + 1) * bw + (x + 1)];
+        vx = x;
+        vy = y;
         const out = fn(view2);
         d[i] = out[0];
         d[i + 1] = out[1];
@@ -9016,6 +9184,37 @@ var Engine = class _Engine {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(work, 0, 0, W, H);
     ctx.imageSmoothingEnabled = true;
+    ctx.restore();
+    return true;
+  }
+  /**
+   * A cheap soft-focus: blur by sampling a small copy and scaling it back up.
+   *
+   * Linear interpolation on the way up is the blur. The work scales with
+   * `side` squared rather than with the project resolution, so this is the
+   * difference between a 24-29 ms full-frame filter and a few milliseconds — and
+   * for a soft-focus look the result is indistinguishable, because the picture is
+   * meant to be soft.
+   */
+  softFocus(ctx, W, H, alpha, side) {
+    const src = this.canvas;
+    if (!src || side < 8) return false;
+    const k = Math.min(1, side / Math.max(W, H));
+    const sw = Math.max(8, Math.round(W * k));
+    const sh = Math.max(8, Math.round(H * k));
+    if (!this.fxCanvas) this.fxCanvas = document.createElement("canvas");
+    const work = this.fxCanvas;
+    work.width = sw;
+    work.height = sh;
+    const wctx = work.getContext("2d");
+    if (!wctx) return false;
+    wctx.imageSmoothingEnabled = true;
+    wctx.clearRect(0, 0, sw, sh);
+    wctx.drawImage(src, 0, 0, sw, sh);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(work, 0, 0, W, H);
     ctx.restore();
     return true;
   }
@@ -10416,13 +10615,13 @@ var Engine = class _Engine {
       const dur = this.duration();
       rec.start(500);
       await this.play();
-      const deadline = performance.now() + (dur + 15) * 1e3;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1e9;
       while (rec.state === "recording" && !recorderError) {
         onProgress(Math.min(1, this.t / Math.max(1e-3, dur)));
         if (!this.playing) break;
-        if (performance.now() > deadline)
+        if (reached(systemClock.nowNs(), deadlineNs))
           throw new Error("Export timed out before playback finished");
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       const endedEarly = this.t < dur - 0.03;
       if (rec.state !== "inactive") rec.stop();
@@ -10552,7 +10751,7 @@ var Engine = class _Engine {
     try {
       await probe.configure({ codec, width: w, height: h, framerate: fps, bitrate: 2e6 });
       const n2 = Math.max(4, Math.min(24, sampleFrames));
-      const started = performance.now();
+      const startedNs = systemClock.nowNs();
       for (let f = 0; f < n2; f++) {
         if (encError) break;
         const t = f / n2 * dur;
@@ -10562,7 +10761,7 @@ var Engine = class _Engine {
         vf.close();
       }
       await probe.flush();
-      const elapsed = performance.now() - started;
+      const elapsed = toMs(systemClock.nowNs() - startedNs);
       if (encError || counted === 0) return null;
       const throughput = recordThroughput(counted, elapsed, { width: w, height: h });
       this.throughput = throughput;
@@ -11033,7 +11232,7 @@ var Engine = class _Engine {
       let lastKeyFrame = -keyEvery;
       await this.play();
       audioArmed = true;
-      const deadline = performance.now() + (dur + 15) * 1e3;
+      const deadlineNs = systemClock.nowNs() + (dur + 15) * 1e9;
       while (this.playing || this.t < dur - 0.03) {
         const targetT = frame / opts.fps;
         if (this.t >= targetT - 2e-3) {
@@ -11056,11 +11255,11 @@ var Engine = class _Engine {
         }
         onProgress(Math.min(1, this.t / Math.max(1e-3, dur)));
         if (encError) break;
-        if (performance.now() > deadline) {
+        if (reached(systemClock.nowNs(), deadlineNs)) {
           encError = new Error("MP4 export timed out before the timeline finished");
           break;
         }
-        await new Promise((r) => setTimeout(r, 16));
+        await new Promise((r) => setTimeout(r, MIN_TIMER_MS));
       }
       audioArmed = false;
       await videoEncoder.flush();
@@ -11146,8 +11345,8 @@ var Engine = class _Engine {
       void this.play();
       for (let f = 0; f < frames; f++) {
         const targetT = f * frameDur;
-        const deadline = performance.now() + 400;
-        while (this.t < targetT && performance.now() < deadline) {
+        const deadlineNs = systemClock.nowNs() + 400 * NS_PER_MS;
+        while (this.t < targetT && !reached(systemClock.nowNs(), deadlineNs)) {
           await new Promise((r) => requestAnimationFrame(() => r(null)));
         }
         await this.frameReadyAt(Math.min(dur, targetT), 400);

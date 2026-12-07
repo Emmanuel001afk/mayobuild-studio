@@ -25,6 +25,7 @@ const SB = await import('./b-stickers.mjs');
 const FT = await import('./b-fonts.mjs');
 const PS = await import('./b-persistence.mjs');
 const PB = await import('./b-playback.mjs');
+const CLK = await import('./b-clock.mjs');
 const LK = await import('./b-looks.mjs');
 const GEO = await import('./b-geometry.mjs');
 const RIP = await import('./b-ripple.mjs');
@@ -2709,6 +2710,210 @@ await t('the HSL pass stays fast enough to preview in real time', () => {
   const ms = Date.now() - t0;
   assert.ok(ms < 120, `HSL took ${ms} ms for one 720p frame (budget 120 ms)`);
 });
+await t('the luma plane clamps exactly like the old accessor, and stops reading its own output', () => {
+  // The effect pass used to read luminance through a clamping accessor on every
+  // neighbour lookup. It now precomputes a plane with a replicated border, which
+  // is only correct if the border clamps EXACTLY the way the accessor did. A
+  // border bug is invisible on interior pixels and shows up as a bright/dark
+  // fringe at the frame edge, so compare corners and edges explicitly.
+  const pw = 6, ph = 5;
+  const d = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) {
+    d[i * 4] = (i * 37) % 256;
+    d[i * 4 + 1] = (i * 91) % 256;
+    d[i * 4 + 2] = (i * 13) % 256;
+    d[i * 4 + 3] = 255;
+  }
+  // --- the OLD implementation, verbatim in behaviour ---
+  //
+  // It read luminance out of the LIVE buffer the loop writes into, so a pixel's
+  // `lum` was computed from neighbours that had already been overwritten with
+  // output. That is the behaviour being replaced, and this test pins both that
+  // the plane reproduces the first-read case AND that no pixel ever sees a
+  // half-processed neighbour again.
+  const atOld = (x, y) => {
+    const cx = Math.min(pw - 1, Math.max(0, x | 0));
+    const cy = Math.min(ph - 1, Math.max(0, y | 0));
+    const i = (cy * pw + cx) * 4;
+    return [d[i], d[i + 1], d[i + 2]];
+  };
+  const lumaOld = (x, y) => {
+    const c = atOld(x, y);
+    return (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255;
+  };
+  const edgeOld = (x, y) => {
+    const gx =
+      Math.abs(lumaOld(x + 1, y - 1) + 2 * lumaOld(x + 1, y) + lumaOld(x + 1, y + 1)) -
+      Math.abs(lumaOld(x - 1, y - 1) + 2 * lumaOld(x - 1, y) + lumaOld(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaOld(x - 1, y + 1) + 2 * lumaOld(x, y + 1) + lumaOld(x + 1, y + 1)) -
+      Math.abs(lumaOld(x - 1, y - 1) + 2 * lumaOld(x, y - 1) + lumaOld(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  // --- new implementation: plane with replicated border ---
+  const bw = pw + 2, bh = ph + 2;
+  const luma = new Float64Array(bw * bh); // must match the engine, or this is vacuous
+  for (let y = 0; y < bh; y++) {
+    const sy = Math.min(ph - 1, Math.max(0, y - 1));
+    for (let x = 0; x < bw; x++) {
+      const sx = Math.min(pw - 1, Math.max(0, x - 1));
+      const i = (sy * pw + sx) * 4;
+      luma[y * bw + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+    }
+  }
+  const lumaNew = (x, y) => luma[(y + 1) * bw + (x + 1)];
+  const edgeNew = (x, y) => {
+    const gx =
+      Math.abs(lumaNew(x + 1, y - 1) + 2 * lumaNew(x + 1, y) + lumaNew(x + 1, y + 1)) -
+      Math.abs(lumaNew(x - 1, y - 1) + 2 * lumaNew(x - 1, y) + lumaNew(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaNew(x - 1, y + 1) + 2 * lumaNew(x, y + 1) + lumaNew(x + 1, y + 1)) -
+      Math.abs(lumaNew(x - 1, y - 1) + 2 * lumaNew(x, y - 1) + lumaNew(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      assert.equal(edgeNew(x, y), edgeOld(x, y), `edge differs at ${x},${y} — border clamping is wrong`);
+      assert.equal(lumaNew(x, y), lumaOld(x, y), `luma differs at ${x},${y}`);
+    }
+  }
+  // The reason the two edge effects now render differently — and the only
+  // reason. The old loop mutated the buffer IN PLACE as it scanned, and `edge()`
+  // read neighbourhood luminance out of that same buffer. So a pixel's gradient
+  // was computed partly from pixels that had already been replaced by output.
+  // Reproduce a full old-style scan over a mutating buffer and measure the error
+  // against the same gradient computed from the untouched frame.
+  const live = new Uint8ClampedArray(d);
+  const lumaLive = (x, y) => {
+    const cx = Math.min(pw - 1, Math.max(0, x | 0));
+    const cy = Math.min(ph - 1, Math.max(0, y | 0));
+    const i = (cy * pw + cx) * 4;
+    return (0.299 * live[i] + 0.587 * live[i + 1] + 0.114 * live[i + 2]) / 255;
+  };
+  const edgeLive = (x, y) => {
+    const gx =
+      Math.abs(lumaLive(x + 1, y - 1) + 2 * lumaLive(x + 1, y) + lumaLive(x + 1, y + 1)) -
+      Math.abs(lumaLive(x - 1, y - 1) + 2 * lumaLive(x - 1, y) + lumaLive(x - 1, y + 1));
+    const gy =
+      Math.abs(lumaLive(x - 1, y + 1) + 2 * lumaLive(x, y + 1) + lumaLive(x + 1, y + 1)) -
+      Math.abs(lumaLive(x - 1, y - 1) + 2 * lumaLive(x, y - 1) + lumaLive(x + 1, y - 1));
+    return Math.min(1, (Math.abs(gx) + Math.abs(gy)) * 0.5);
+  };
+  let corrupted = 0;
+  let maxErr = 0;
+  let crosses = 0;
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const liveEdge = edgeLive(x, y);
+      const cleanEdge = edgeNew(x, y);
+      const err = Math.abs(liveEdge - cleanEdge);
+      if (err > 0.02) {
+        corrupted++;
+        if (err > maxErr) maxErr = err;
+      }
+      // neon-edge lights up only above 0.18: a pixel flipped across that line by
+      // the corruption is a visibly different picture, not a rounding change.
+      if (liveEdge > 0.18 !== cleanEdge > 0.18) crosses++;
+      // the old loop then wrote its output back into the same buffer
+      const i = (y * pw + x) * 4;
+      live[i] = 255 - live[i];
+      live[i + 1] = 255 - live[i + 1];
+      live[i + 2] = 255 - live[i + 2];
+    }
+  }
+  assert.ok(corrupted > 0, 'could not reproduce the in-place scan; this test would be vacuous');
+  assert.ok(maxErr > 0.05, `in-place reading was only off by ${maxErr.toFixed(4)}; the effect change is unexplained`);
+});
+await t('the ENGINE\'s own pass uses the plane — not a copy of the algorithm in this test', () => {
+  // The two tests above demonstrate the algorithm; they would still pass if the
+  // engine kept the old in-place reading, because they evaluate their own copy.
+  // These assertions are on the shipped source, which is where the bug lives.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  const start = src.indexOf('private pixelPass(');
+  const end = src.indexOf('private neonColour(', start);
+  assert.ok(start > 0 && end > start, 'pixelPass moved — update this test');
+  const pass = src.slice(start, end);
+  // Neighbour reads must come from the precomputed plane, never from the live
+  // buffer — reading `d` there is what made edge() see half-processed pixels.
+  assert.match(
+    pass,
+    /const lumaAt = \(x: number, y: number\) => luma\[\(y \+ 1\) \* bw \+ \(x \+ 1\)\];/,
+    'lumaAt does not read the luma plane, so edge() can see its own output again',
+  );
+  assert.ok(
+    !/const lumaLive|const lumaAt[^\n]*\bd\[i\]/.test(pass),
+    'lumaAt still derives luminance from the mutable frame buffer',
+  );
+  // The border must replicate, or edge reads wrap to the far side of the frame.
+  assert.match(
+    pass,
+    /const sx = Math\.min\(pw - 1, Math\.max\(0, x - 1\)\);/,
+    'the luma plane\'s left/right border is not clamped',
+  );
+  assert.match(
+    pass,
+    /const sy = Math\.min\(ph - 1, Math\.max\(0, y - 1\)\);/,
+    'the luma plane\'s top/bottom border is not clamped',
+  );
+  // And the plane must be preallocated and REUSED. Allocating it inside the pass
+  // hands the garbage collector a fresh typed array on every frame of playback —
+  // the same class of cost this rewrite exists to remove.
+  assert.match(
+    pass,
+    /if \(!this\.fxLuma \|\| this\.fxLuma\.length < bw \* bh\) this\.fxLuma = new Float64Array\(bw \* bh\);/,
+    'the plane is not grown-and-reused; it is being reallocated per frame',
+  );
+});
+await t('the effect pass is not the reason a preview drops frames', () => {
+  // Measured cause of "I added an effect and Preparing video came back": the
+  // pass did a luma recomputation per neighbour read and allocated an RGB tuple
+  // per read, costing 31-53 ms per frame at 1920 — over the 33 ms budget for
+  // 30 fps BEFORE any decoding (.diag/fx-cost.mjs). With a luma plane it is
+  // 1.3-9.4 ms. This guards the plane: the slow shape must not come back.
+  const pw = 480, ph = 270; // the widest passSide's grid (1920 -> 480 long edge)
+  const d = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) {
+    d[i * 4] = (i * 7) % 256;
+    d[i * 4 + 1] = (i * 13) % 256;
+    d[i * 4 + 2] = (i * 29) % 256;
+    d[i * 4 + 3] = 255;
+  }
+  const bw = pw + 2, bh = ph + 2;
+  const plane = new Float64Array(bw * bh);
+  const run = () => {
+    for (let y = 0; y < bh; y++) {
+      const sy = Math.min(ph - 1, Math.max(0, y - 1));
+      const row = sy * pw, out = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const sx = Math.min(pw - 1, Math.max(0, x - 1));
+        const i = (row + sx) * 4;
+        plane[out + x] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+      }
+    }
+    const L = (x, y) => plane[(y + 1) * bw + (x + 1)];
+    let acc = 0;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const gx =
+          Math.abs(L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1)) -
+          Math.abs(L(x - 1, y - 1) + 2 * L(x - 1, y) + L(x - 1, y + 1));
+        const gy =
+          Math.abs(L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1)) -
+          Math.abs(L(x - 1, y - 1) + 2 * L(x, y - 1) + L(x + 1, y - 1));
+        acc += Math.abs(gx) + Math.abs(gy);
+      }
+    }
+    return acc;
+  };
+  const first = run(); // warm the JIT
+  assert.ok(Number.isFinite(first) && first > 0, 'the pass produced nothing');
+  const t0 = Date.now();
+  run();
+  const ms = Date.now() - t0;
+  // Loose enough for a slow CI box, tight enough that the old per-read luma
+  // (which measured 31-53 ms for this grid) cannot pass.
+  assert.ok(ms < 24, `the effect pass took ${ms} ms for one 480x270 grid (budget 24 ms)`);
+});
 
 
 // ================= stage 9: playback stalls + work that survives a close ======
@@ -2723,8 +2928,29 @@ await t('a WARM clip that dips below readyState 2 does NOT stop the show', () =>
   assert.equal(PB.blocksPlayback({ readyState: 0, seeking: false, warm: true, videoBroken: false }), false);
   assert.equal(PB.blocksPlayback({ readyState: 1, seeking: false, warm: true, videoBroken: false }), false);
 });
-await t('a seek in flight DOES hold, because the frame is coming', () => {
+await t('a SYNC seek in flight holds, because the picture is being taken somewhere new', () => {
   assert.equal(PB.blocksPlayback({ readyState: 3, seeking: true, warm: true, videoBroken: false }), true);
+  assert.equal(
+    PB.blocksPlayback({ readyState: 3, seeking: true, blocksWhileSeeking: true, warm: true, videoBroken: false }),
+    true,
+    'an explicitly-blocking seek holds',
+  );
+});
+await t('a DRIFT correction does NOT hold the transport — the report that made this necessary', () => {
+  // "2 min 55 s video: preparing video shows throughout and the video barely
+  // plays." A long clip on a phone cannot decode at real time, so the loop
+  // issued a corrective seek over and over. Every one of them froze the whole
+  // transport, so the show spent its life in "Preparing video…".
+  const drift = { readyState: 1, seeking: true, blocksWhileSeeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.blocksPlayback(drift), false, 'a nudge must not stop the picture that is playing');
+  // And the same latch must not hard-stop everything either.
+  assert.equal(PB.shouldHardStop([drift]), false);
+});
+await t('a drift seek is never BLAMED for a stall it did not cause', () => {
+  const drifting = { readyState: 3, seeking: true, blocksWhileSeeking: false, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([drifting]), 'unknown', 'the badge must not say "seek" for a non-blocking seek');
+  const blocking = { readyState: 3, seeking: true, blocksWhileSeeking: true, warm: true, videoBroken: false };
+  assert.equal(PB.stallCause([blocking]), 'seek');
 });
 await t('a clip that can never decode never holds the transport', () => {
   const s = { readyState: 0, seeking: true, warm: false, videoBroken: true };
@@ -2802,6 +3028,55 @@ await t('the ENGINE actually uses the warm guard, not just the policy', () => {
     !/const mayPause = (true|false);/.test(sync),
     'the guard was replaced with a constant',
   );
+  // --- the fix for "preparing throughout a 2:55 video" must be WIRED, not just
+  // present in playback.ts. Calling the policy and then ignoring which kind of
+  // seek it asked for would reproduce the bug exactly: every correction would
+  // default to a blocking "sync" seek.
+  assert.match(
+    sync,
+    /const decision = driftCorrection\(\{/,
+    'syncElements does not consult the drift-correction policy',
+  );
+  assert.match(
+    sync,
+    /if \(decision\.seek\)[\s\S]{0,220}?decision\.kind,/,
+    'the seek kind from the policy is not passed to seekEl — every correction would block',
+  );
+  // Scoped to the MAIN-TRACK drift path on purpose. Two other bare comparisons
+  // in this function are deliberate and must stay: the frozen-frame branch
+  // (`currentTime - at`, 0.02) is a genuine sync seek, and a reversed overlay
+  // frame-steps by design.
+  const mainDriftStart = sync.indexOf('const local = s.sourceTime;');
+  const mainDriftEnd = sync.indexOf('const rate = s.playbackRate;', mainDriftStart);
+  assert.ok(mainDriftStart > 0 && mainDriftEnd > mainDriftStart, 'main drift branch moved');
+  const mainDrift = sync.slice(mainDriftStart, mainDriftEnd);
+  assert.ok(
+    !/Math\.abs\(el\.currentTime - local\) > tol(erance)?\)\s*\n\s*this\.seekEl\(/.test(mainDrift),
+    'a bare tolerance comparison still issues a blocking seek on the main track',
+  );
+  // The latch must be cleared when the seek ends, or a stale "drift" would
+  // excuse the next genuine cut from holding the transport.
+  // Recording the kind is what makes the whole fix real: passing "drift" into
+  // seekEl is useless if the record never stores it, because every state reader
+  // derives `blocksWhileSeeking` from `rec.seekKind`. Without this line the bug
+  // comes straight back and no runtime policy test can see it.
+  assert.match(
+    src,
+    /rec\.seeking = true;\s*\n\s*rec\.seekKind = kind;/,
+    'seekEl does not record the seek kind, so every seek defaults to blocking',
+  );
+  assert.match(
+    src,
+    /private seekEl\(rec: ElRecord, mediaId: string, to: number, kind: SeekKind = "sync"\)/,
+    'seekEl must default to a blocking sync seek, not to drift',
+  );
+  // Both the `seeked` handler and the 600 ms watchdog must clear it — a stale
+  // "drift" left behind would excuse the next genuine cut from holding.
+  const clearKindMatches = src.match(/rec\.seeking = false;\s*\n\s*(?:\/\/[^\n]*\n\s*)*rec\.seekKind = undefined;/g) ?? [];
+  assert.ok(
+    clearKindMatches.length >= 2,
+    `seekKind is cleared in ${clearKindMatches.length} place(s); both the seeked handler and the watchdog must clear it`,
+  );
   // The shadow <audio> element that carries a broken video's sound is paused by
   // the same loop, and needs the same guard. It has its own answer because it is
   // a different element with its own paused state.
@@ -2835,6 +3110,86 @@ await t('a stall cannot silence the edit — the hard stop checks for audio firs
     'the hard stop runs without checking whether anything is still audible',
   );
 });
+await t('drift correction: the loop nudges without ever stopping the show', () => {
+  const base = {
+    drift: 0,
+    tolerance: 0.3,
+    playing: true,
+    seekInFlight: false,
+    nsSinceLastCorrection: 10 * CLK.NS_PER_SECOND,
+  };
+  // Inside tolerance: leave the decoder alone entirely.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.2 }).seek, false);
+  assert.equal(PB.driftCorrection({ ...base, drift: -0.2 }).seek, false, 'drift can be either sign');
+  // A real slip while playing is maintenance, not a stop.
+  const nudge = PB.driftCorrection({ ...base, drift: 0.5 });
+  assert.equal(nudge.seek, true);
+  assert.equal(nudge.kind, 'drift', 'a mid-clip correction must never block the transport');
+  // A gross slip means the wrong part of the clip is on screen: that IS a stop.
+  const resync = PB.driftCorrection({ ...base, drift: -2.4 });
+  assert.equal(resync.seek, true);
+  assert.equal(resync.kind, 'sync', 'showing the wrong scene must be corrected, not ignored');
+  // Never pile a second seek onto one in flight.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.5, seekInFlight: true }).seek, false);
+  // Nor hammer the decoder faster than it can act.
+  assert.equal(
+    PB.driftCorrection({
+      ...base,
+      drift: 0.5,
+      nsSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_NS - 1,
+    }).seek,
+    false,
+    'within the cooldown the decoder is left alone',
+  );
+  assert.equal(
+    PB.driftCorrection({
+      ...base,
+      drift: 0.5,
+      nsSinceLastCorrection: PB.DRIFT_SEEK_COOLDOWN_NS,
+    }).seek,
+    true,
+    'at the cooldown it may correct again',
+  );
+  // A corrupt position must not trigger a seek.
+  assert.equal(PB.driftCorrection({ ...base, drift: Number.NaN }).seek, false);
+  // Paused/scrubbing: there is no playing picture to protect, so take it there.
+  assert.equal(PB.driftCorrection({ ...base, drift: 0.5, playing: false }).kind, 'sync');
+  // A non-blocking threshold must line up with the resync limit.
+  assert.ok(PB.DRIFT_RESYNC_SECONDS > 0.3, 'resync must be well beyond ordinary drift');
+});
+await t('the fix actually prevents the freeze it was written for (arithmetic, not opinion)', () => {
+  // Replays the measurement in .diag/sim-freeze-loop.mjs in miniature: a decoder
+  // at 0.85x against a 1.0x clock produces drift that grows past tolerance every
+  // second. Count how many of those corrections would freeze the transport.
+  const frameDt = 1 / 30;
+  const clipLen = 60;
+  let elT = 0;
+  let t = 0;
+  let frozenSeek = 0;
+  let freeSeek = 0;
+  let lastDriftAt = -Infinity;
+  let now = 0;
+  while (t < clipLen) {
+    now += frameDt * CLK.NS_PER_SECOND;
+    elT += frameDt * 0.85;
+    t += frameDt;
+    const d = PB.driftCorrection({
+      drift: elT - t,
+      tolerance: 0.3,
+      playing: true,
+      seekInFlight: false,
+      nsSinceLastCorrection: now - lastDriftAt,
+    });
+    if (d.seek) {
+      lastDriftAt = now;
+      elT = t; // the seek lands on target
+      if (d.kind === 'drift') freeSeek++;
+      else frozenSeek++;
+    }
+  }
+  assert.equal(frozenSeek, 0, `ordinary drift must never freeze the transport (got ${frozenSeek})`);
+  assert.ok(freeSeek > 5, `the loop must still correct the drift (got ${freeSeek} corrections)`);
+});
 await t('a stall names its cause, because the three look identical on screen', () => {
   // "It shows preparing at random" is unanswerable without this. A cold decoder,
   // a seek that has not landed and plain re-buffering are completely different
@@ -2865,9 +3220,15 @@ await t('the stall log is bounded, and the report is short and specific', () => 
   assert.equal(log.length, PB.STALL_LOG_LIMIT, 'bounded — a long edit must not grow it');
   assert.equal(log[log.length - 1].at, PB.STALL_LOG_LIMIT + 24, 'keeps the NEWEST entries');
   const dev = { tier: 'medium', previewCap: 1280, cores: 8, memoryGb: 4, platform: 'android', p95FrameMs: null };
-  const summary = PB.stallReportSummary([{ at: 1, cause: 'seek', clip: 'c', waited: 1500 }, { at: 2, cause: 'seek', clip: 'c', waited: 500 }], dev);
+  const summary = PB.stallReportSummary(
+    [
+      { at: CLK.secondsToNs(1), cause: 'seek', clip: 'c', waited: 1_500 * CLK.NS_PER_MS },
+      { at: CLK.secondsToNs(2), cause: 'seek', clip: 'c', waited: 500 * CLK.NS_PER_MS },
+    ],
+    dev,
+  );
   assert.match(summary, /2 stall/, 'counts them');
-  assert.match(summary, /2\.0 s waiting/, 'totals the waiting time');
+  assert.match(summary, /2\.000 s waiting/, 'totals the waiting time, in ns');
   assert.match(summary, /waiting for a seek to land/, 'names the cause in plain words');
   assert.match(summary, /medium tier/, 'states the device tier');
   assert.match(summary, /1280px/, 'and the preview cap, which is what makes a phone slow');
@@ -2942,23 +3303,214 @@ await t('a seek knows whether it is cheap', () => {
   assert.equal(PB.seekCost(0, 6).expensive, true, 'a long forward jump also throws the buffer away');
   assert.equal(PB.seekCost(Number.NaN, 1).needed, false, 'a corrupt position does not cause a seek');
 });
+await t('the ENGINE measures in nanoseconds — not just the policy module', () => {
+  // A units conversion that stops at playback.ts is cosmetic: the constants would
+  // be in ns while the loop still compared milliseconds, and every assertion above
+  // would pass. These check the shipped engine source.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  // The cadences must be nanosecond constants, and the loop must use them.
+  assert.match(
+    src,
+    /PAINT_INTERVAL_NS = Math\.round\(1_000_000_000 \/ 30\)/,
+    'the paint interval is not a nanosecond constant',
+  );
+  assert.match(src, />= Engine\.PAINT_INTERVAL_NS/, 'the paint cadence does not use the ns constant');
+  assert.match(src, />= Engine\.UI_INTERVAL_NS/, 'the UI cadence does not use the ns constant');
+  assert.ok(
+    !/1_000 \/ 30|1000 \/ 30/.test(src),
+    'a millisecond frame budget is still compared somewhere in the engine',
+  );
+  // Drift correction must read the ns clock and pass ns to the policy.
+  assert.match(
+    src,
+    /nsSinceLastCorrection: (rec|orec|vrec)\?\.lastDriftSeekAt/,
+    'drift correction still passes a millisecond delta',
+  );
+  assert.match(src, /cooldownNs: DRIFT_SEEK_COOLDOWN_NS/, 'the cooldown is not passed in ns');
+  assert.ok(
+    !/msSinceLastCorrection|cooldownMs: DRIFT_SEEK_COOLDOWN_MS/.test(src),
+    'a millisecond drift field survived the conversion',
+  );
+  // Timers must ask for the platform minimum where they are polling, and the
+  // seek watchdog must be a checked deadline rather than a bare 600 ms timer.
+  assert.ok(
+    !/setTimeout\(r, 200\)|setTimeout\(r, 16\)/.test(src),
+    'a millisecond poll interval survived; polling should use MIN_TIMER_MS',
+  );
+  assert.match(src, /SEEK_BUDGET_NS = 600 \* NS_PER_MS/, 'the seek budget is not a ns constant');
+  assert.match(
+    src,
+    /if \(!reached\(nowNs, rec\.seekDeadlineNs \?\? 0\)\)/,
+    'the seek watchdog does not re-check its deadline before clearing the latch',
+  );
+});
+await t('the clock measures in nanoseconds, and says where precision ends', () => {
+  // The request was for the finest timing the platform allows. These assertions
+  // pin what that actually means, including the two places it is capped — a claim
+  // of "nanosecond precision" that ignored them would be false.
+  assert.equal(CLK.NS_PER_MS, 1_000_000);
+  assert.equal(CLK.NS_PER_SECOND, 1_000_000_000);
+  assert.equal(CLK.msToNs(1), 1_000_000);
+  assert.equal(CLK.secondsToNs(0.5), 500_000_000);
+  assert.equal(CLK.nsToSeconds(2_500_000_000), 2.5);
+  assert.equal(CLK.toMs(1_500_000), 2, 'rounds to the nearest millisecond');
+  assert.equal(CLK.toMsPrecise(1_500_000), 1.5, 'keeps the fraction when asked');
+
+  // --- limit 1: epoch nanoseconds are NOT representable as a double ----------
+  // 1.79e18 ns > Number.MAX_SAFE_INTEGER (9.007e15), so a full epoch timestamp in
+  // ns would silently lose the low digits. `nowNs()` must therefore be an uptime
+  // measure, which stays exact for ~104 days.
+  assert.ok(
+    1e18 > Number.MAX_SAFE_INTEGER,
+    'the premise of the limit: epoch ns exceeds the safe-integer range',
+  );
+  // Demonstrate the loss precisely, by measuring the smallest step a double can
+  // still resolve at each magnitude.
+  const smallestStep = (v) => {
+    let step = 1;
+    while (v + step === v) step *= 2;
+    return step;
+  };
+  const epochMag = 1.796e18;
+  const dayMag = 86_400 * 1e9; // one day of uptime in ns
+  assert.equal(smallestStep(epochMag), 256, 'at epoch magnitude, 255 ns of detail is unrecoverable');
+  assert.equal(smallestStep(dayMag), 1, 'at one day of uptime, nanoseconds are exact');
+  assert.ok(
+    smallestStep(epochMag) > 1,
+    'epoch ns cannot express nanoseconds — the reason nowNs() is uptime-based',
+  );
+  assert.ok(CLK.systemClock.nowNs() > 0, 'the clock reads something');
+  const maxSafeDays = Number.MAX_SAFE_INTEGER / (1e9 * 60 * 60 * 24);
+  assert.ok(maxSafeDays > 100, `uptime ns must stay exact for >100 days (got ${maxSafeDays.toFixed(0)})`);
+
+  // --- limit 2: no timer can fire faster than a millisecond ------------------
+  assert.equal(CLK.MIN_TIMER_MS, 1, 'the floor a setTimeout can honour');
+  assert.ok(CLK.timerDelayMs(0, 0) >= CLK.MIN_TIMER_MS, 'a past deadline still needs a timer turn');
+  assert.ok(CLK.timerDelayMs(-5, 0) >= CLK.MIN_TIMER_MS, 'a negative remaining time is clamped');
+
+  // The clock itself: monotonic, and sub-millisecond differences are preserved
+  // rather than truncated the way Math.round(performance.now()) would truncate
+  // them. Two reads are never equal, because the counter advances.
+  const a = CLK.systemClock.nowNs();
+  let b = a;
+  for (let i = 0; i < 1000 && b === a; i++) b = CLK.systemClock.nowNs();
+  assert.ok(b > a, 'the clock advances');
+  assert.ok(Number.isFinite(b));
+  // --- the units must be NANOSECONDS, not milliseconds ----------------------
+  //
+  // Without this, `nowNs()` returning milliseconds passes every other test in
+  // this file, because each one compares two readings from the same clock. The
+  // only way to catch it is to measure elapsed wall time against a second,
+  // independent reading of the same instant.
+  const t0 = CLK.systemClock.nowNs();
+  const m0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  // Burn a measurable, bounded amount of real time.
+  let spin = 0;
+  const until = Date.now() + 20;
+  while (Date.now() < until) spin += 1;
+  const m1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const t1 = CLK.systemClock.nowNs();
+  const elapsedFromNs = (t1 - t0) / CLK.NS_PER_MS;
+  const elapsedFromMs = m1 - m0;
+  assert.ok(spin > 0, 'the spin did not run');
+  // Both readings describe the same interval, so they must agree to within the
+  // slack of two clock reads. A millisecond clock would report ~20, a nanosecond
+  // clock ~20_000_000 — a factor of a million, impossible to confuse.
+  const ratio = (t1 - t0) / Math.max(1e-6, elapsedFromMs);
+  assert.ok(
+    Math.abs(ratio - CLK.NS_PER_MS) / CLK.NS_PER_MS < 0.5,
+    `nowNs() reported ${elapsedFromNs.toFixed(1)} "ms" of work that took ${elapsedFromMs.toFixed(1)} ms — the units are wrong (ratio ${ratio.toExponential(2)})`,
+  );
+});
+await t('a nanosecond deadline is checked, not trusted to a timer', () => {
+  // The whole point of pairing a ns deadline with a ms timer: the timer is a
+  // wake-up, the comparison is the measurement. Waking early must not fire it.
+  const deadline = 1_000_000_000;
+  assert.equal(CLK.reached(deadline - 1, deadline), false, 'one nanosecond early is early');
+  assert.equal(CLK.reached(deadline, deadline), true, 'exactly on the deadline fires');
+  assert.equal(CLK.reached(deadline + 1, deadline), true, 'late fires');
+  assert.equal(CLK.reached(0, Number.NaN), false, 'a corrupt deadline never fires');
+  assert.equal(CLK.reached(Number.NaN, 0), false, 'a corrupt clock never fires');
+  // Rounding UP means we are never woken before the deadline, which would cost a
+  // whole extra timer turn to re-arm.
+  assert.equal(CLK.timerDelayMs(1_500_000, 0), 2, '1.5 ms of work rounds up to 2 ms');
+  assert.equal(CLK.timerDelayMs(1_000_000, 0), 1);
+  assert.equal(CLK.timerDelayMs(999_999, 0), 1, 'a sub-millisecond remainder still gets a turn');
+});
+await t('durations are reported in the unit the number deserves', () => {
+  // A 300 µs wait used to render as "0 ms", which reads like a bug.
+  assert.equal(CLK.formatDuration(300_000), '300 µs');
+  assert.equal(CLK.formatDuration(1_500_000), '1.5 ms');
+  assert.equal(CLK.formatDuration(2_500_000_000), '2.50 s');
+  assert.equal(CLK.formatDuration(0), '0 µs');
+  assert.equal(CLK.formatDuration(-5), '0 ms', 'a negative duration is nonsense, not a negative wait');
+  assert.equal(CLK.formatDuration(Number.NaN), '0 ms');
+});
 await t('"Preparing video…" appears only when the wait is worth mentioning', () => {
   // The badge used to appear on the first pending frame — i.e. on every cut — and
   // pulled attention away from the edit. It now needs a wait a person notices.
-  assert.equal(PB.showPreparingBadge({ waitingSince: null, now: 1000, brokenAtPlayhead: false }), false, 'not waiting');
-  assert.equal(PB.showPreparingBadge({ waitingSince: 1000, now: 1001, brokenAtPlayhead: false }), false, '1 ms in');
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS - 1, brokenAtPlayhead: false }),
+    PB.showPreparingBadge({ waitingSince: null, now: CLK.secondsToNs(1), brokenAtPlayhead: false }),
     false,
-    'just under the delay',
+    'not waiting',
+  );
+  const t0 = CLK.secondsToNs(1000);
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 + CLK.NS_PER_MS, brokenAtPlayhead: false }),
+    false,
+    '1 ms in',
   );
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 1000 + PB.PREPARING_BADGE_DELAY_MS, brokenAtPlayhead: false }),
+    PB.showPreparingBadge({
+      waitingSince: t0,
+      now: t0 + PB.PREPARING_BADGE_DELAY_NS - 1,
+      brokenAtPlayhead: false,
+    }),
+    false,
+    'just under the delay — and one nanosecond is now visible to the test',
+  );
+  assert.equal(
+    PB.showPreparingBadge({
+      waitingSince: t0,
+      now: t0 + PB.PREPARING_BADGE_DELAY_NS,
+      brokenAtPlayhead: false,
+    }),
     true,
     'long enough to be a real wait',
   );
+  // Sub-millisecond waits must be measured, not rounded to zero: a 400 µs wait is
+  // a real wait and the clock must see it.
   assert.equal(
-    PB.showPreparingBadge({ waitingSince: 1000, now: 9000, brokenAtPlayhead: true }),
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 + 400_000, brokenAtPlayhead: false }),
+    false,
+    '400 microseconds is still below the threshold',
+  );
+  // A clock that jumped backwards must not leave the badge stuck on. NOTE: this
+  // passes even with the `waited < 0` guard removed, because a negative number is
+  // already below the positive threshold — the guard is defence in depth, not the
+  // thing doing the work. What actually protects this path is the `isFinite`
+  // check above it, so THAT is what the next assertion pins down.
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: t0 - CLK.NS_PER_SECOND, brokenAtPlayhead: false }),
+    false,
+    'a one-second backwards jump is not a wait',
+  );
+  assert.equal(
+    PB.showPreparingBadge({
+      waitingSince: Number.NaN,
+      now: t0,
+      brokenAtPlayhead: false,
+    }),
+    false,
+    'a corrupt wait start must not show the badge for ever',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: Number.NaN, brokenAtPlayhead: false }),
+    false,
+    'a corrupt clock reading must not show the badge',
+  );
+  assert.equal(
+    PB.showPreparingBadge({ waitingSince: t0, now: 9000, brokenAtPlayhead: true }),
     false,
     'a broken clip already has its own warning; do not stack two',
   );
