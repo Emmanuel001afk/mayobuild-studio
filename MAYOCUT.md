@@ -1879,6 +1879,78 @@ wasm (`background.ts` sets `numThreads = 1` explicitly), so no feature is faster
 on one build today — but if that changes, the website would pull ahead unless
 COOP/COEP is served by the desktop server too.
 
+### The play loop was comparing milliseconds to nanoseconds (Stage 24)
+
+Asked to look for efficiency problems, the honest answer is that there was one
+enormous one sitting in the play loop, and everything built on top of it was
+dormant.
+
+`requestAnimationFrame` hands its callback **milliseconds**. Every cadence in
+`Engine` is expressed in **nanoseconds** — `PAINT_INTERVAL_NS = 1_000_000_000/30`
+and `UI_INTERVAL_NS = 1_000_000_000/15`, both added when the engine moved to ns
+timing. The loop compared the two directly:
+
+```ts
+const step = (now: number) => {              // now is MILLISECONDS
+  ...
+  if (now - this.lastPaintAt >= Engine.PAINT_INTERVAL_NS) { ... this.draw(); }
+  if (now - this.lastUiTimeAt  >= Engine.UI_INTERVAL_NS)  { ... this.onTime?.(this.t); }
+```
+
+`33_333_333` compared against a millisecond delta requires **9.26 hours** of
+continuous playback to become true (`66_666_667` needs 18.5). The guard was
+therefore false on every frame:
+
+| | intended | actual |
+| --- | --- | --- |
+| `draw()` from the play loop | 30 / s | **0 / s** |
+| `onTime()` from the play loop | 15 / s | **0 / s** |
+
+Emulating the loop at 60 Hz for ten hours gives **one** draw and **zero** UI
+updates. The preview picture only advanced on incidental DOM events (`seeked`,
+`loadeddata`), and the time readout in the transport only moved on a seek. Every
+seamless-playback mechanism beneath that line — the last-good-frame hold, the
+paint gate, the warm/pre-roll sets, drift correction — was reachable only through
+paths that did not depend on the gate.
+
+**Why the existing test did not catch it.** There is an audit case named "the
+ENGINE measures in nanoseconds" that asserts the source *contains*
+`PAINT_INTERVAL_NS = Math.round(1_000_000_000 / 30)` and *uses* `>= Engine.PAINT_INTERVAL_NS`.
+Both were true. Text cannot tell a millisecond from a nanosecond, so the test was
+green while the app drew nothing. That is a false-green test, and it is worth
+naming as such.
+
+**The fix** converts once, at the top of the frame, and keeps the loop in ns:
+
+```ts
+const step = (rafMs: number) => {
+  const now = rafMs * NS_PER_MS;
+```
+
+Two consequences had to follow or the fix introduces a worse bug:
+
+- `dt` was `(now - lastNow) / 1000`, correct for ms. With `now` in ns that is
+  1000× too slow, so it is now `(now - lastNow) / NS_PER_SECOND`.
+- `lastNow` was seeded with `performance.now()` in `play()`; it is now seeded in
+  ns to match.
+
+**The replacement test checks arithmetic, not text.** It reproduces the cadence
+maths at 60 Hz and asserts real counts (≈30 paints and 12-16 UI updates per
+second), then runs the *old* arithmetic and asserts it produces exactly zero.
+Reverting the conversion makes the audit fail. Measured in the shipped bundle
+after the fix: `let r = n * vk` — the multiply is present.
+
+**Still open, and now genuinely live.** The re-render reduction this loop was
+supposed to buy has never actually been exercised, because the gate never fired.
+With the gate working, a playhead update is now real work again: `onTime` calls
+`setT`, `t` is React state, and no component in `src/mayocut/components` is
+wrapped in `React.memo` (0 occurrences repo-wide). So `Timeline` re-renders at the
+UI cadence *and* `Inspector`, `Library` and `Assist` re-render with it even though
+`Library` and `Assist` do not receive `t` at all. Wrapping the three that do not
+depend on the playhead is the next step; it is deliberately not bundled into this
+fix, because changing what re-renders at the same time as changing how often it
+re-renders makes a regression impossible to attribute.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export

@@ -53,7 +53,15 @@ import {
   type ExportPlan,
 } from "./export-plan";
 import { audioFxRecipe, buildAudioFx, makeImpulse, type AudioFxId } from "./audio-fx";
-import { MIN_TIMER_MS, NS_PER_MS, reached, systemClock, timerDelayMs, toMs } from "./clock";
+import {
+  MIN_TIMER_MS,
+  NS_PER_MS,
+  NS_PER_SECOND,
+  reached,
+  systemClock,
+  timerDelayMs,
+  toMs,
+} from "./clock";
 import { applyCurveLuts, buildCurveLuts, curvesActive } from "./curves";
 import { applyHsl, hslActive } from "./hsl";
 import {
@@ -1542,7 +1550,10 @@ export class Engine {
     const cold = this.videosAwaitingFrame().length > 0;
     await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
-    this.lastNow = performance.now();
+    // Seeded in NANOSECONDS to match the loop's converted clock; the loop
+    // derives dt from the difference, so seeding it in ms would make the
+    // first frame 1000x too long.
+    this.lastNow = performance.now() * NS_PER_MS;
     this.lastPaintAt = 0;
     this.lastUiTimeAt = 0;
     this.onPlayingChange?.(true);
@@ -1918,8 +1929,22 @@ export class Engine {
 
   private loopRaf() {
     cancelAnimationFrame(this.raf);
-    const step = (now: number) => {
+    const step = (rafMs: number) => {
       if (!this.playing) return;
+      // requestAnimationFrame hands us MILLISECONDS. Every cadence in this class
+      // is expressed in NANOSECONDS (PAINT_INTERVAL_NS, UI_INTERVAL_NS), so the
+      // timestamp is converted once, here, and `now` is ns for the rest of the
+      // frame.
+      //
+      // This conversion is the whole bug that made playback paint nothing: the
+      // loop used to compare the ms timestamp directly against the ns constants,
+      // so `now - lastPaintAt >= 33_333_333` needed 9.26 HOURS of playback to
+      // become true and the guard was false on every frame. draw() and onTime()
+      // were therefore never called from the play loop at all — the preview only
+      // advanced on incidental events (a `seeked`, a `loadeddata`), and the
+      // timeline time text never moved. All the "seamless playback" work beneath
+      // this line was dead code in practice.
+      const now = rafMs * NS_PER_MS;
       // Do not advance the timeline or let audio run ahead while a preview
       // video is still loading or seeking. Real-time exports preflight their
       // first frame separately and must not silently insert recording time.
@@ -1956,7 +1981,7 @@ export class Engine {
         this.syncElements(true);
         this.lastNow = now;
       }
-      const dt = Math.min(0.25, (now - this.lastNow) / 1000);
+      const dt = Math.min(0.25, (now - this.lastNow) / NS_PER_SECOND);
       const dur = this.duration();
       this.lastNow = now;
       // Transport rate. Clamped rather than trusted: a stale or NaN rate would
