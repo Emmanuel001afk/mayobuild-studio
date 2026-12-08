@@ -5610,6 +5610,7 @@ function buildAudioFx(ctx, id, opts = {}) {
 
 // src/mayocut/clock.ts
 var NS_PER_MS = 1e6;
+var NS_PER_SECOND = 1e9;
 var MIN_TIMER_MS = 1;
 var systemClock = {
   nowNs() {
@@ -7126,7 +7127,7 @@ var Engine = class _Engine {
     const cold = this.videosAwaitingFrame().length > 0;
     await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
-    this.lastNow = performance.now();
+    this.lastNow = performance.now() * NS_PER_MS;
     this.lastPaintAt = 0;
     this.lastUiTimeAt = 0;
     this.onPlayingChange?.(true);
@@ -7458,8 +7459,9 @@ var Engine = class _Engine {
   }
   loopRaf() {
     cancelAnimationFrame(this.raf);
-    const step = (now) => {
+    const step = (rafMs) => {
       if (!this.playing) return;
+      const now = rafMs * NS_PER_MS;
       if (!this.exporting && this.videosAwaitingFrame().length) {
         if (!this.buffering) {
           this.setBuffering(true);
@@ -7481,7 +7483,7 @@ var Engine = class _Engine {
         this.syncElements(true);
         this.lastNow = now;
       }
-      const dt = Math.min(0.25, (now - this.lastNow) / 1e3);
+      const dt = Math.min(0.25, (now - this.lastNow) / NS_PER_SECOND);
       const dur = this.duration();
       this.lastNow = now;
       const rate = Number.isFinite(this.playbackRate) ? Math.max(0.1, Math.min(8, this.playbackRate)) : 1;

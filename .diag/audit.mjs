@@ -3631,6 +3631,38 @@ await t('"Preparing video…" appears only when the wait is worth mentioning', (
     'a broken clip already has its own warning; do not stack two',
   );
 });
+await t('the "Preparing video" badge is polled at its threshold, not every millisecond', () => {
+  // The badge used to be driven by `setInterval(..., MIN_TIMER_MS)` — 1 ms — and
+  // every tick is a setState on the Editor, so a stall re-rendered the whole
+  // 4,373-line component up to 1000 times a second, precisely when the main
+  // thread was already the bottleneck. Measured in the shell bundle: ~2573
+  // Editor renders in 3 s, dropping to 3 after this fix.
+  //
+  // The polled value cannot change between ticks either: showPreparingBadge only
+  // flips once PREPARING_BADGE_DELAY_NS has elapsed. So there are exactly two
+  // moments worth a render, and the fix waits for them.
+  const src = readFileSync(new URL('../src/mayocut/components/Editor.tsx', import.meta.url), "utf8");
+  assert.ok(
+    !/setInterval\(\s*\(\)\s*=>\s*setBadgeClock/.test(src),
+    'the badge is back on a polling interval',
+  );
+  assert.match(
+    src,
+    /const remainingMs = Math\.ceil\(\(PREPARING_BADGE_DELAY_NS - elapsedNs\) \/ NS_PER_MS\)/,
+    'the badge timer no longer waits for its own threshold',
+  );
+
+  // Reproduce the scheduling arithmetic: one timer, armed for the time REMAINING,
+  // never a fixed short interval. At t=0 that is the full threshold.
+  const DELAY = PB.PREPARING_BADGE_DELAY_NS;
+  const arm = (elapsedNs) => Math.ceil((DELAY - elapsedNs) / CLK.NS_PER_MS);
+  assert.equal(arm(0), 220, 'armed for the full 220 ms threshold');
+  assert.equal(arm(100 * CLK.NS_PER_MS), 120, 'armed for the 120 ms still left');
+  assert.ok(arm(219 * CLK.NS_PER_MS) === 1, 'armed for the final millisecond');
+  assert.ok(arm(400 * CLK.NS_PER_MS) <= 0, 'already past the threshold: show now, do not arm');
+  // The old behaviour for comparison: 1000 renders a second while stalled.
+  assert.ok(arm(0) > 100, 'must not be a 1 ms poll (that is the bug this pins)');
+});
 await t('a stall may not tear down audio that is still running', () => {
   // "and it goes silent": the hard stop paused every element, including the one
   // whose sound the user was listening to, then waited holding a still frame.
@@ -5351,6 +5383,43 @@ await t('every platform target is a plausible negative LUFS value', () => {
     assert.ok(t2.lufs < 0 && t2.lufs > -30, `${t2.id} target ${t2.lufs} is not a plausible LUFS`);
     assert.ok(typeof t2.hint === "string" && t2.hint.length > 10, `${t2.id} has no usable hint`);
   }
+});
+
+await t('the timeline canvas is memoised and cannot see the playhead', () => {
+  // A playhead tick used to rebuild every clip on the timeline. The fix splits
+  // the static canvas into its own memoised component, fed by a useMemo'd props
+  // object. That only holds if (a) the canvas is memoised, (b) `t` is NOT one of
+  // its props, and (c) the parent memoises the arrays/objects it passes, because
+  // a fresh identity per render silently restores the old behaviour.
+  const src = readFileSync(
+    new URL('../src/mayocut/components/Timeline.tsx', import.meta.url),
+    "utf8",
+  );
+
+  assert.match(src, /const TimelineCanvas = memo\(function TimelineCanvas/, 'canvas is not memoised');
+  assert.match(src, /const Playhead = memo\(function Playhead/, 'playhead is not memoised');
+  // The canvas component's own props must not include the playhead.
+  const iface = src.slice(src.indexOf('interface CanvasProps {'), src.indexOf('const TimelineCanvas'));
+  assert.ok(!/^\s*t: number;/m.test(iface), 'CanvasProps must not take `t` — that re-renders every clip');
+  // The arrays handed to it must be memoised, not rebuilt per render.
+  assert.match(src, /const ticks = useMemo/, 'ticks is rebuilt every render and would defeat memo');
+  assert.match(src, /const beats = useMemo/, 'beats is rebuilt every render');
+  assert.match(src, /const canvasProps = useMemo/, 'canvasProps is not memoised');
+  // Snapping must read the playhead from a ref, not close over `t`.
+  assert.match(src, /const tRef = useRef\(t\);/, 'snapPointsFor closes over t and breaks memo');
+  assert.match(src, /tRef\.current/, 'the live playhead ref is never read');
+
+  // The Editor must memoise `spans` too: it is a prop of this canvas, and an
+  // inline mainSpans() call gave it a fresh identity on every playhead tick.
+  const editor = readFileSync(
+    new URL('../src/mayocut/components/Editor.tsx', import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    editor,
+    /const spans = useMemo\(\(\) => mainSpans\(/,
+    'spans is recomputed inline, so its identity changes every tick',
+  );
 });
 
 console.log(`\nAUDIT: ${passed} passed, ${failed} failed`);

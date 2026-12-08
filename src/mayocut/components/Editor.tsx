@@ -89,8 +89,9 @@ import {
 } from "../types";
 import { fmtBytes, fmtTime, importFiles, kindFromMime } from "../utils";
 import { gifSpanMs } from "../export-plan";
-import { MIN_TIMER_MS, systemClock } from "../clock";
+import { NS_PER_MS, systemClock } from "../clock";
 import {
+  PREPARING_BADGE_DELAY_NS,
   showPreparingBadge,
   STALL_CAUSE_TEXT,
   stallReportSummary,
@@ -2247,8 +2248,16 @@ export function Editor({
 
   // ------------------------------------------------------------- selection-derived
 
-  const spans = mainSpans(project ?? EMPTY_PROJECT);
-  const dur = project ? projectDuration(project) : 0;
+  /**
+   * MEMOISED, because this array is a prop of the memoised timeline canvas.
+   *
+   * `mainSpans` was recomputed inline on every Editor render — and the Editor
+   * re-renders on every playhead tick. Computing it is trivial (~1 us), but the
+   * fresh ARRAY identity defeated `memo` on Timeline and re-rendered every clip
+   * on the timeline. The abstraction was fine; its identity was not.
+   */
+  const spans = useMemo(() => mainSpans(project ?? EMPTY_PROJECT), [project]);
+  const dur = useMemo(() => (project ? projectDuration(project) : 0), [project]);
   const selClip: MainClip | OverlayClip | null = (() => {
     const eng = engineRef.current;
     if (!eng || !selection) return null;
@@ -2288,13 +2297,25 @@ export function Editor({
    */
   useEffect(() => {
     if (waitStartedAt === null) return;
-    // The badge only needs to ask "has enough time passed", and the threshold is
-    // compared in nanoseconds. A timer can never fire faster than a millisecond,
-    // so re-reading the clock on the shortest interval the platform will honour
-    // is the finest the badge can be — MIN_TIMER_MS, not an arbitrary 90 ms.
-    const id = window.setInterval(() => setBadgeClock(systemClock.nowNs()), MIN_TIMER_MS);
-    setBadgeClock(systemClock.nowNs());
-    return () => window.clearInterval(id);
+    // POLL AT THE THRESHOLD, NOT AT THE TIMER FLOOR.
+    //
+    // This used to re-read the clock every MIN_TIMER_MS (1 ms) "for the finest
+    // the badge can be". Every tick is a setState on the Editor, which
+    // re-renders this entire component — so a stall fired ~1000 renders a
+    // second, at exactly the moment the main thread is the bottleneck. And the
+    // value being polled could not change: `showPreparingBadge` only flips once
+    // PREPARING_BADGE_DELAY_NS (220 ms) has elapsed since `waitStartedAt`.
+    //
+    // Only two moments are worth a render: when the badge can appear, and when
+    // it becomes visible. One timeout, no polling, still shown at the threshold.
+    const elapsedNs = systemClock.nowNs() - waitStartedAt;
+    const remainingMs = Math.ceil((PREPARING_BADGE_DELAY_NS - elapsedNs) / NS_PER_MS);
+    if (remainingMs <= 0) {
+      setBadgeClock(systemClock.nowNs());
+      return;
+    }
+    const id = window.setTimeout(() => setBadgeClock(systemClock.nowNs()), remainingMs);
+    return () => window.clearTimeout(id);
   }, [waitStartedAt]);
 
   const brokenAtPlayhead = (() => {

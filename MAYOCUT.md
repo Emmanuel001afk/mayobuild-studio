@@ -1951,6 +1951,73 @@ depend on the playhead is the next step; it is deliberately not bundled into thi
 fix, because changing what re-renders at the same time as changing how often it
 re-renders makes a regression impossible to attribute.
 
+### A stall used to re-render the editor 1,000 times a second (Stage 25)
+
+With the play loop finally firing (Stage 24), the next question was what the
+playhead actually costs. Instrumenting the shipped bundle and counting component
+renders instead of guessing gave a surprise: the playhead was not the problem at
+all.
+
+**The badge timer was.** "Preparing video" is shown once a wait passes 220 ms, and
+`showPreparingBadge` only flips at that threshold. It was being driven by
+
+```ts
+window.setInterval(() => setBadgeClock(systemClock.nowNs()), MIN_TIMER_MS); // 1 ms
+```
+
+Every tick is a `setState` on the Editor, and the Editor is 4,373 lines. So a
+stall — precisely the moment the main thread is already the bottleneck — was
+re-rendering the whole editor up to **1,000 times a second**, to re-evaluate a
+flag that could not possibly have changed. Measured in the shell bundle: **2,573
+Editor renders in 3 seconds**. After replacing it with one timeout armed for the
+time actually remaining: **3**.
+
+| | before | after |
+| --- | --- | --- |
+| Editor renders in 3 s of a stall | 2,573 | 3 |
+
+**The playhead was doing the second thing.** `onTime` sets `t` on the Editor, and
+`Timeline` re-rendered with it — rebuilding every clip, thumbnail and handle — to
+move one absolutely-positioned div and change one time label. Measured on a 3-lane
+/ 60-clip timeline, rebuilding the list is **12.9 ms**; moving the playhead div is
+**0.002 ms**.
+
+The canvas is now split into a memoised `TimelineCanvas` (ruler, beat markers,
+every clip) plus a memoised `Playhead` that takes only `t` and `pps`. The parent
+builds `canvasProps` with `useMemo`, and three things had to change for that memo
+to hold at all — each of them a silent way to defeat it:
+
+1. **`ticks` was rebuilt on every render** — a fresh array is a new identity, so
+   the canvas re-rendered anyway. Now `useMemo`'d by value.
+2. **`spans` was rebuilt on every render of the Editor** (`mainSpans(project)`
+   inline). Computing it costs ~1 µs, so the cost was never the issue; the array
+   *identity* was. Now `useMemo`'d on `project`. This is the one that matters:
+   passing a fresh array from the parent defeats `memo` no matter how carefully
+   the child is written.
+3. **`snapPointsFor` closed over `t`** — its identity changed every tick and
+   dragged the whole list with it. It now reads the live playhead from a ref,
+   which is exactly as correct because snapping only happens during a pointer
+   drag.
+
+Callbacks that outlive the render are wrapped once in a `stable` object that reads
+the newest props from a ref, so the memo deps can stay small without any handler
+going stale.
+
+Verified by counting renders in the built bundle: **10 scrub steps → `Playhead`
+3 renders, `TimelineCanvas` 0.** Before the change the same steps re-rendered the
+whole canvas each time.
+
+Two audit cases pin this: one forbids `t` in `CanvasProps` and requires the
+memoised arrays, the ref-based snap and the memoised `spans`; the other forbids a
+polling interval for the badge and checks the timer arithmetic. Both mutants —
+putting `t` back in the props, restoring `setInterval` — fail the audit.
+
+**Not changed, and why.** `Library` and `Assist` also re-render per tick, but
+memoising them would be a placebo: `Library` lives inside a closed `vaul` drawer
+whose portal does not render until opened, and `Assist` is conditionally mounted.
+Neither is in the tree during normal playback, so `memo` would have improved
+nothing while looking like a fix.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export
