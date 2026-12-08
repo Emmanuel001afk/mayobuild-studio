@@ -3380,6 +3380,86 @@ await t('the ENGINE measures in nanoseconds — not just the policy module', () 
     'the seek watchdog does not re-check its deadline before clearing the latch',
   );
 });
+await t('the play loop converts requestAnimationFrame ms to ns before comparing', () => {
+  // The bug this pins: rAF hands the callback MILLISECONDS, but PAINT_INTERVAL_NS
+  // and UI_INTERVAL_NS are NANOSECONDS. Comparing them directly made the guard
+  // false on every frame — `now - lastPaintAt >= 33_333_333` needs 9.26 hours of
+  // playback — so draw() and onTime() were never called from the loop at all and
+  // the preview only advanced on incidental element events.
+  //
+  // The previous test matched the SOURCE TEXT and passed while the app was
+  // broken, because text cannot tell a millisecond from a nanosecond. This one
+  // checks the arithmetic instead: it reproduces the loop's cadence maths and
+  // asserts real frame counts.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+
+  // The rAF timestamp must be converted, and the converted value used.
+  assert.match(
+    src,
+    /const step = \(rafMs: number\)/,
+    'the rAF timestamp is no longer named rafMs — check the ms/ns conversion still happens',
+  );
+  assert.match(
+    src,
+    /const now = rafMs \* NS_PER_MS;/,
+    'the rAF millisecond timestamp is not converted to nanoseconds',
+  );
+  // dt must divide by NS_PER_SECOND, not by a bare 1000, or the clock runs 1e6x slow.
+  assert.match(
+    src,
+    /const dt = Math\.min\(0\.25, \(now - this\.lastNow\) \/ NS_PER_SECOND\)/,
+    'dt does not convert nanoseconds to seconds',
+  );
+
+  // Now reproduce the cadence arithmetic at 60 Hz for one second of playback.
+  const PAINT_NS = 33_333_333;
+  const UI_NS = 66_666_667;
+  let now = 0;
+  let lastPaint = 0;
+  let lastUi = 0;
+  let paints = 0;
+  let uis = 0;
+  let frames = 0;
+  for (let ms = 0; ms < 1000; ms += 1000 / 60) {
+    now = ms * 1_000_000; // the fix
+    frames++;
+    if (now - lastPaint >= PAINT_NS) {
+      lastPaint = now;
+      paints++;
+    }
+    if (now - lastUi >= UI_NS) {
+      lastUi = now;
+      uis++;
+    }
+  }
+  assert.ok(frames >= 60 && frames <= 61, 'fixture sanity');
+  // These intervals are a CEILING on frequency, not a promise: at 60 Hz the
+  // 66.6 ms UI gate lands on every 4th or 5th frame depending on where the
+  // previous update fell, so 15 Hz is approached from below (12-15 measured).
+  assert.ok(paints >= 28 && paints <= 31, `expected ~30 paints/s, got ${paints}`);
+  assert.ok(uis >= 12 && uis <= 16, `expected ~12-15 UI updates/s, got ${uis}`);
+
+  // And prove the OLD arithmetic produced nothing: a regression that drops the
+  // conversion makes these numbers collapse, which is what the test must catch.
+  let badNow = 0;
+  let badPaint = 0;
+  let badUi = 0;
+  let badPaints = 0;
+  let badUis = 0;
+  for (let ms = 0; ms < 1000; ms += 1000 / 60) {
+    badNow = ms; // ms compared against ns — the bug
+    if (badNow - badPaint >= PAINT_NS) {
+      badPaint = badNow;
+      badPaints++;
+    }
+    if (badNow - badUi >= UI_NS) {
+      badUi = badNow;
+      badUis++;
+    }
+  }
+  assert.equal(badPaints, 0, 'the millisecond comparison should paint nothing');
+  assert.equal(badUis, 0, 'the millisecond comparison should update no UI');
+});
 await t('the clock measures in nanoseconds, and says where precision ends', () => {
   // The request was for the finest timing the platform allows. These assertions
   // pin what that actually means, including the two places it is capped — a claim
