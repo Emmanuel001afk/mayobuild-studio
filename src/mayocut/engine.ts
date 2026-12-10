@@ -758,7 +758,8 @@ export class Engine {
   loopRegion: { a: number; b: number } | null = null;
   loop = true;
   private raf = 0;
-  private lastNow = 0;
+  /** Null until the play loop adopts its first rAF timestamp. */
+  private lastNow: number | null = null;
   /** ms the clock has been held waiting for a frame (reset when ready) */
   private stallMs = 0;
   /** measured frame throughput, from measureThroughput() */
@@ -1550,10 +1551,21 @@ export class Engine {
     const cold = this.videosAwaitingFrame().length > 0;
     await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
-    // Seeded in NANOSECONDS to match the loop's converted clock; the loop
-    // derives dt from the difference, so seeding it in ms would make the
-    // first frame 1000x too long.
-    this.lastNow = performance.now() * NS_PER_MS;
+    // Seeded on the SAME clock the loop will use.
+    //
+    // This used to be `performance.now() * NS_PER_MS` while the loop derived
+    // `now` from the requestAnimationFrame timestamp. Those are different
+    // readings of the same clock: the rAF timestamp is the moment the frame
+    // STARTED, which can be tens of milliseconds BEFORE a performance.now()
+    // taken during that frame. The first frame therefore computed a NEGATIVE
+    // dt, `this.t` went negative, and sampleTimeline threw "Invalid timeline
+    // time (-0.0548…)" — the reported crash, which took the editor down on a
+    // phone where a frame legitimately takes ~50 ms.
+    //
+    // The loop adopts this value on its first frame (see `if (this.lastNow ===
+    // null)`), so playback costs no forced layout here and every dt is
+    // measured on one clock.
+    this.lastNow = null;
     this.lastPaintAt = 0;
     this.lastUiTimeAt = 0;
     this.onPlayingChange?.(true);
@@ -1929,7 +1941,66 @@ export class Engine {
 
   private loopRaf() {
     cancelAnimationFrame(this.raf);
-    const step = (rafMs: number) => {
+    /**
+     * SUPERVISED STEP.
+     *
+     * The loop body calls into the timeline resolver, the media elements and the
+     * renderer. If any of those throws, the old code simply never re-armed the
+     * requestAnimationFrame: playback froze, the transport stayed in "playing",
+     * and the transport could not be restarted because `play()` early-returns
+     * when it already thinks it is playing. That is a ZOMBIE TRANSPORT — the
+     * reported crash left exactly that state behind.
+     *
+     * Now a throw stops the transport cleanly and is reported, so the user can
+     * press Play again instead of being stuck. The error is still surfaced (it
+     * is not swallowed), but the editor stays usable.
+     */
+    this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
+  }
+
+  /** Entry point for every frame: runs the step, or stops the transport cleanly. */
+  private loopSupervised(rafMs: number) {
+    try {
+      this.loopStep(rafMs);
+    } catch (error) {
+      this.stopOnLoopError(error);
+    }
+  }
+
+  /**
+   * The transport failed mid-frame: stop it in a state the user can recover from.
+   *
+   * Deliberately NOT silent: the error is re-thrown out of a microtask so the
+   * existing global handler still records it (the red bar in the shell names the
+   * real cause). What changes is that `playing` goes false and the loop stops,
+   * so the next Play press works.
+   */
+  private stopOnLoopError(error: unknown) {
+    this.playing = false;
+    cancelAnimationFrame(this.raf);
+    try {
+      for (const rec of this.els.values()) {
+        const e = rec.el as Partial<AudioEl>;
+        if (e && !e.paused) e.pause?.();
+        if (rec.audioFallback && !rec.audioFallback.paused) rec.audioFallback.pause();
+      }
+    } catch {
+      /* stopping audio must not mask the original failure */
+    }
+    this.onPlayingChange?.(false);
+    // NOT reported via onStall: a stall has a cause and a duration, and this is
+    // neither. Fabricating a stall entry would pollute the stall report that
+    // exists to explain playback problems.
+    // Re-throw asynchronously so the reporter records the real cause without
+    // re-entering this handler synchronously from inside the rAF callback.
+    queueMicrotask(() => {
+      throw error instanceof Error ? error : new Error(String(error));
+    });
+  }
+
+  /** One frame of the transport. Extracted so `loopRaf` can supervise it. */
+  private loopStep(rafMs: number) {
+    {
       if (!this.playing) return;
       // requestAnimationFrame hands us MILLISECONDS. Every cadence in this class
       // is expressed in NANOSECONDS (PAINT_INTERVAL_NS, UI_INTERVAL_NS), so the
@@ -1973,7 +2044,7 @@ export class Engine {
           // that was going to resolve the wait, so the loop waited for ever.
         }
         this.lastNow = now;
-        this.raf = requestAnimationFrame(step);
+        this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
         return;
       }
       if (this.buffering) {
@@ -1981,7 +2052,15 @@ export class Engine {
         this.syncElements(true);
         this.lastNow = now;
       }
-      const dt = Math.min(0.25, (now - this.lastNow) / NS_PER_SECOND);
+      // dt is CLAMPED TO BOTH ENDS, and a null lastNow only happens on the
+      // first frame after play(). A negative dt is not theoretical: it is what
+      // the reported RangeError was made of. An unclamped negative step moved
+      // the playhead before zero, sampleTimeline rejected it, and the throw
+      // escaped the draw loop into the global error handler — the editor stayed
+      // on screen behind a red bar, and every later frame threw the same way.
+      const previous = this.lastNow;
+      const dt =
+        previous === null ? 0 : Math.min(0.25, Math.max(0, (now - previous) / NS_PER_SECOND));
       const dur = this.duration();
       this.lastNow = now;
       // Transport rate. Clamped rather than trusted: a stale or NaN rate would
@@ -2033,9 +2112,8 @@ export class Engine {
         this.lastUiTimeAt = now;
         this.onTime?.(this.t);
       }
-      this.raf = requestAnimationFrame(step);
-    };
-    this.raf = requestAnimationFrame(step);
+      this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
+    }
   }
 
   /**

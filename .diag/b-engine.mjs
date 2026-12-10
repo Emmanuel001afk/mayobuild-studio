@@ -6468,7 +6468,8 @@ var Engine = class _Engine {
   loopRegion = null;
   loop = true;
   raf = 0;
-  lastNow = 0;
+  /** Null until the play loop adopts its first rAF timestamp. */
+  lastNow = null;
   /** ms the clock has been held waiting for a frame (reset when ready) */
   stallMs = 0;
   /** measured frame throughput, from measureThroughput() */
@@ -7127,7 +7128,7 @@ var Engine = class _Engine {
     const cold = this.videosAwaitingFrame().length > 0;
     await this.awaitFrameFor(this.t, playStartBudgetMs(!cold));
     this.playing = true;
-    this.lastNow = performance.now() * NS_PER_MS;
+    this.lastNow = null;
     this.lastPaintAt = 0;
     this.lastUiTimeAt = 0;
     this.onPlayingChange?.(true);
@@ -7459,7 +7460,43 @@ var Engine = class _Engine {
   }
   loopRaf() {
     cancelAnimationFrame(this.raf);
-    const step = (rafMs) => {
+    this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
+  }
+  /** Entry point for every frame: runs the step, or stops the transport cleanly. */
+  loopSupervised(rafMs) {
+    try {
+      this.loopStep(rafMs);
+    } catch (error) {
+      this.stopOnLoopError(error);
+    }
+  }
+  /**
+   * The transport failed mid-frame: stop it in a state the user can recover from.
+   *
+   * Deliberately NOT silent: the error is re-thrown out of a microtask so the
+   * existing global handler still records it (the red bar in the shell names the
+   * real cause). What changes is that `playing` goes false and the loop stops,
+   * so the next Play press works.
+   */
+  stopOnLoopError(error) {
+    this.playing = false;
+    cancelAnimationFrame(this.raf);
+    try {
+      for (const rec of this.els.values()) {
+        const e = rec.el;
+        if (e && !e.paused) e.pause?.();
+        if (rec.audioFallback && !rec.audioFallback.paused) rec.audioFallback.pause();
+      }
+    } catch {
+    }
+    this.onPlayingChange?.(false);
+    queueMicrotask(() => {
+      throw error instanceof Error ? error : new Error(String(error));
+    });
+  }
+  /** One frame of the transport. Extracted so `loopRaf` can supervise it. */
+  loopStep(rafMs) {
+    {
       if (!this.playing) return;
       const now = rafMs * NS_PER_MS;
       if (!this.exporting && this.videosAwaitingFrame().length) {
@@ -7475,7 +7512,7 @@ var Engine = class _Engine {
           }
         }
         this.lastNow = now;
-        this.raf = requestAnimationFrame(step);
+        this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
         return;
       }
       if (this.buffering) {
@@ -7483,7 +7520,8 @@ var Engine = class _Engine {
         this.syncElements(true);
         this.lastNow = now;
       }
-      const dt = Math.min(0.25, (now - this.lastNow) / NS_PER_SECOND);
+      const previous = this.lastNow;
+      const dt = previous === null ? 0 : Math.min(0.25, Math.max(0, (now - previous) / NS_PER_SECOND));
       const dur = this.duration();
       this.lastNow = now;
       const rate = Number.isFinite(this.playbackRate) ? Math.max(0.1, Math.min(8, this.playbackRate)) : 1;
@@ -7522,9 +7560,8 @@ var Engine = class _Engine {
         this.lastUiTimeAt = now;
         this.onTime?.(this.t);
       }
-      this.raf = requestAnimationFrame(step);
-    };
-    this.raf = requestAnimationFrame(step);
+      this.raf = requestAnimationFrame((t) => this.loopSupervised(t));
+    }
   }
   /**
    * True when no active video can show a frame right now.

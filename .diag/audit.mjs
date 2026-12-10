@@ -3396,7 +3396,7 @@ await t('the play loop converts requestAnimationFrame ms to ns before comparing'
   // The rAF timestamp must be converted, and the converted value used.
   assert.match(
     src,
-    /const step = \(rafMs: number\)/,
+    /private loopStep\(rafMs: number\)/,
     'the rAF timestamp is no longer named rafMs — check the ms/ns conversion still happens',
   );
   assert.match(
@@ -3405,10 +3405,13 @@ await t('the play loop converts requestAnimationFrame ms to ns before comparing'
     'the rAF millisecond timestamp is not converted to nanoseconds',
   );
   // dt must divide by NS_PER_SECOND, not by a bare 1000, or the clock runs 1e6x slow.
+  // dt must divide by NS_PER_SECOND (not a bare 1000), and must be clamped at
+  // BOTH ends — the lower clamp is what stops a backwards clock step turning the
+  // playhead negative (the reported -0.0548 RangeError).
   assert.match(
     src,
-    /const dt = Math\.min\(0\.25, \(now - this\.lastNow\) \/ NS_PER_SECOND\)/,
-    'dt does not convert nanoseconds to seconds',
+    /Math\.min\(0\.25, Math\.max\(0, \(now - previous\) \/ NS_PER_SECOND\)\)/,
+    'dt does not convert nanoseconds to seconds, or is not clamped to >= 0',
   );
 
   // Now reproduce the cadence arithmetic at 60 Hz for one second of playback.
@@ -5420,6 +5423,82 @@ await t('the timeline canvas is memoised and cannot see the playhead', () => {
     /const spans = useMemo\(\(\) => mainSpans\(/,
     'spans is recomputed inline, so its identity changes every tick',
   );
+});
+
+await t('the loop never steps the playhead backwards (the -0.0548 crash)', () => {
+  // Reported from a phone: "Something went wrong: RangeError: Invalid timeline
+  // time (-0.05480000009595464)." — a red bar over a still-usable editor, and
+  // playback that never restarted.
+  //
+  // The cause was two clocks. `play()` seeded `lastNow` from
+  // `performance.now()*NS_PER_MS`, while the loop computed `now` from the
+  // requestAnimationFrame TIMESTAMP — the moment the frame STARTED. On a phone a
+  // frame can start ~55 ms before the performance.now() taken inside it, so the
+  // very first dt was -0.055 s, `t` went negative, and sampleTimeline threw.
+  //
+  // These assertions replay that arithmetic. 100 ms is the performance.now()
+  // sampled by play(); 45.2 ms is the timestamp of the frame that runs next.
+
+  // OLD behaviour, reproduced exactly:
+  let oldT = 0;
+  let oldLast = 100.0 * 1e6;
+  const oldNow = 45.2 * 1e6;
+  const oldDt = Math.min(0.25, (oldNow - oldLast) / 1e9);
+  oldT += oldDt;
+  assert.ok(oldDt < 0, `the old seed produced a negative dt (${oldDt})`);
+  assert.ok(Math.abs(oldT - -0.0548) < 0.001, `reproduces the reported value, got ${oldT}`);
+  assert.throws(() => TL.sampleTimeline({ id: 'p', name: 'p', aspect: '16:9', main: [], tracks: [] }, oldT), /Invalid timeline time/);
+
+  // NEW behaviour: a null seed means "adopt this frame, no time passes", and
+  // every later dt is clamped to >= 0.
+  const step = (lastNow, nowNs) =>
+    lastNow === null ? 0 : Math.min(0.25, Math.max(0, (nowNs - lastNow) / 1e9));
+  assert.equal(step(null, 45.2 * 1e6), 0, 'the first frame must not move the playhead');
+  assert.equal(step(100.0 * 1e6, 45.2 * 1e6), 0, 'a backwards clock step yields 0, never negative');
+  assert.equal(step(45.2e6, 45.2e6), 0, 'a zero-length frame is 0');
+  assert.ok(step(0, 16.7e6) > 0, 'a normal frame advances');
+  assert.ok(step(0, 5e9) === 0.25, 'a huge gap is still capped at 0.25 s');
+
+  // A full second of 60 Hz frames must land on ~1.000 s, not throw.
+  let t = 0;
+  let last = null;
+  for (let i = 0; i <= 60; i++) {
+    const nowNs = (45.2 + i * (1000 / 60)) * 1e6;
+    t += step(last, nowNs);
+    last = nowNs;
+  }
+  assert.ok(Math.abs(t - 1) < 1e-6, `one second of frames should be 1s, got ${t}`);
+  assert.doesNotThrow(() => TL.sampleTimeline({ id: 'p', name: 'p', aspect: '16:9', main: [], tracks: [] }, t));
+
+  // And the source must actually be built that way — the arithmetic above is
+  // only a model of the loop, so pin the real code too.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  assert.match(src, /private lastNow: number \| null = null;/, 'lastNow must start null, not on a different clock');
+  assert.match(src, /this\.lastNow = null;/, 'play() must not seed lastNow from performance.now()');
+  assert.match(
+    src,
+    /Math\.min\(0\.25, Math\.max\(0, \(now - previous\) \/ NS_PER_SECOND\)\)/,
+    'dt must be clamped to >= 0 as well as <= 0.25',
+  );
+});
+await t('a throw in the play loop stops the transport instead of zombie-ing it', () => {
+  // The old loop re-armed rAF on its last line. Any throw skipped that line, so
+  // the loop died while `playing` stayed true — and play() early-returns when it
+  // already thinks it is playing, so the transport could never be restarted.
+  // That is the state the reported crash left the editor in.
+  const src = readFileSync(new URL('../src/mayocut/engine.ts', import.meta.url), 'utf8');
+  assert.match(src, /private loopSupervised\(rafMs: number\)/, 'the frame is not supervised');
+  assert.match(
+    src,
+    /try \{\s*this\.loopStep\(rafMs\);\s*\} catch \(error\) \{\s*this\.stopOnLoopError\(error\);\s*\}/,
+    'the loop body is not wrapped in try/catch',
+  );
+  assert.match(src, /private stopOnLoopError\(error: unknown\)/, 'no recovery path exists');
+  // Recovery must clear `playing` — otherwise play() keeps early-returning.
+  const stop = src.slice(src.indexOf('private stopOnLoopError'), src.indexOf('private loopStep'));
+  assert.match(stop, /this\.playing = false;/, 'recovery must clear the playing flag');
+  assert.match(stop, /cancelAnimationFrame/, 'recovery must stop the loop');
+  assert.match(stop, /onPlayingChange\?\.\(false\)/, 'recovery must tell the UI playback stopped');
 });
 
 console.log(`\nAUDIT: ${passed} passed, ${failed} failed`);
