@@ -2018,6 +2018,69 @@ whose portal does not render until opened, and `Assist` is conditionally mounted
 Neither is in the tree during normal playback, so `memo` would have improved
 nothing while looking like a fix.
 
+### Two clocks, one negative playhead (Stage 26)
+
+Reported from a phone, with a screenshot:
+
+> ⚠ Something went wrong: RangeError: Invalid timeline time
+> (-0.05480000009595464). The playhead must be a finite, non-negative number
+> of seconds.
+
+The editor was still on screen behind that bar, but playback was dead and Play
+would not restart it.
+
+**The number was the diagnosis.** `-0.0548` is not a wild value — it is about
+55 ms, which is one slow frame on a phone. It could only have come from a
+subtraction between two different readings of the clock.
+
+That is exactly what the play loop did. `play()` seeded the previous-frame time
+from `performance.now()`, while the loop body took its time from the
+**requestAnimationFrame timestamp**. Those are not interchangeable: the rAF
+timestamp is the instant the frame *started*, which on a busy device can be tens
+of milliseconds *before* a `performance.now()` sampled inside that same frame.
+The very first dt was therefore negative:
+
+```
+dt = (45.2 ms - 100.0 ms) / 1000 = -0.0548 s
+t  = 0 + dt            = -0.0548 s
+```
+
+`sampleTimeline` refuses a negative instant (correctly — a renderer must not be
+given an instant that does not exist), so it threw. `seek()` clamps `t`, but the
+play loop never goes through `seek()`: it does `this.t += dt * rate` with no lower
+bound at all. That is the whole bug.
+
+Two things then made it worse than a one-frame error:
+
+1. **The loop was unsupervised.** The body re-armed `requestAnimationFrame` on
+   its last line, so any throw skipped the re-arm: the loop died. But `playing`
+   stayed `true`, and `play()` early-returns when it already thinks it is
+   playing — a **zombie transport**. That is why the app looked alive but would
+   not play.
+2. The error reached the global handler and drew the red bar, once, while the
+   picture stayed frozen.
+
+**The fix is three lines of arithmetic and one structural guard:**
+
+- `lastNow` starts `null` instead of being seeded from a second clock. The loop
+  adopts the first rAF timestamp as its origin, so every dt is measured on ONE
+  clock and the first frame advances by exactly zero.
+- dt is clamped at both ends: `Math.min(0.25, Math.max(0, ...))`. A backwards
+  clock step now means "no time passed", never "the playhead moved backwards".
+- The frame body is wrapped in `loopSupervised` → `loopStep`. A throw now stops
+  the transport cleanly (clears `playing`, pauses audio, tells the UI) and
+  re-throws out of a microtask so the reporter still names the real cause. It is
+  not swallowed — it just no longer leaves the editor stuck.
+
+**Three audit cases, all mutant-checked.** One replays the exact reported
+arithmetic and asserts the old seed produces `-0.0548` and that `sampleTimeline`
+throws on it, then asserts the new path advances 1.000 s over a second of 60 Hz
+frames. One forbids seeding from `performance.now()` and requires the clamp. One
+requires the supervision wrapper and that recovery clears `playing`. Removing the
+clamp, restoring the old seed, or dropping the try/catch each fail the audit.
+
+Confirmed in the shipped bundle: `lastNow=null`, `Math.min(.25,Math.max(0,(n-r)…`.
+
 ## Roadmap (stages)
 
 1. ✅ Core editor — import, tracks, trim/split, audio, text, transitions, export
