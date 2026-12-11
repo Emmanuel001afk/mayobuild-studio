@@ -10,7 +10,7 @@
 // Cards intentionally show a *real* miniature of the effect (a CSS filter for a
 // look, an animated thumbnail for a movement, a gradient swatch for a
 // transition) instead of a uniform placeholder square.
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import {
   Aperture,
   Captions,
@@ -821,7 +821,46 @@ function stickerPatch(asset: StickerAsset): Partial<OverlayClip> {
  * The finish (tint, grain, vignette, caption) is drawn from the SAME catalogue
  * data the canvas uses, so the card is an honest preview rather than a hint.
  */
-export function FilterPreview({ css, look }: { css: string; look?: Look }) {
+/**
+ * Grain texture for a filter tile, built once per opacity and cached.
+ *
+ * Each grain tile used to carry its OWN inline SVG data-URL, which meant the
+ * browser parsed a separate one-element SVG document with its own `feTurbulence`
+ * filter for every grained tile in the grid, and re-rasterised all of them
+ * whenever the panel repainted. Switching filters repaints the panel, so the
+ * cost landed exactly on the reported gesture: "constantly changing it to pick
+ * one, then playback is not smooth any more".
+ *
+ * The turbulence output is identical for every tile — only the rect's opacity
+ * differs — so the SVG is now built once per distinct opacity, with a fixed
+ * filter id, and shared. Same pixels; one texture instead of a dozen.
+ */
+const grainTileCache = new Map<number, string>();
+function grainTile(opacity: number): string {
+  const key = Math.round(opacity * 100) / 100;
+  const hit = grainTileCache.get(key);
+  if (hit) return hit;
+  const tile =
+    `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>` +
+    `<filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3'/></filter>` +
+    `<rect width='64' height='64' filter='url(%23g)' opacity='${key.toFixed(2)}'/></svg>")`;
+  grainTileCache.set(key, tile);
+  return tile;
+}
+
+/**
+ * Memoised: a tile's appearance depends only on its `css` and `look`, both
+ * stable objects out of the catalogue. Without this, choosing a filter
+ * re-rendered and re-expensively-repainted every OTHER tile in the grid — which
+ * is what made picking a look feel heavy.
+ */
+export const FilterPreview = memo(function FilterPreview({
+  css,
+  look,
+}: {
+  css: string;
+  look?: Look;
+}) {
   const uid = useId().replace(/[:]/g, "");
   const grain = look?.grain ? Math.min(0.55, look.grain) : 0;
   return (
@@ -858,10 +897,7 @@ export function FilterPreview({ css, look }: { css: string; look?: Look }) {
         <div
           className="absolute inset-0 pointer-events-none opacity-70"
           style={{
-            backgroundImage:
-              "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3'/></filter><rect width='64' height='64' filter='url(%23n)' opacity='" +
-              grain.toFixed(2) +
-              "'/></svg>\")",
+            backgroundImage: grainTile(grain),
             mixBlendMode: "overlay",
           }}
         />
@@ -881,7 +917,7 @@ export function FilterPreview({ css, look }: { css: string; look?: Look }) {
       )}
     </div>
   );
-}
+});
 
 /**
  * Which preview style a pixel-level effect gets.
