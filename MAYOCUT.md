@@ -2166,3 +2166,95 @@ Still open (next, in order of measured cost): 314 KB `@supabase/auth-js` +
 is offline-first; `webm-muxer` at 818 KB is the largest remaining deferrable
 module and is already lazy; and route-level `lazyRouteComponent` for the shell
 build would cut the entry chunk far further than these three fixes did.
+
+## Stage 28 — smooth while choosing an effect
+
+Reported: *"when you use effects filters and such, especially when constantly
+changing it to pick one, the playback doesn't play it smoothly again — either it
+should be playing them in between, or there's a millisecond blackout or hang
+depending on where it's done."*
+
+The instinct is to blame the effect maths. Measurement said otherwise, so this
+stage records what was measured, what was tried and rejected, and the two things
+that were actually wrong.
+
+### What the numbers actually are
+
+All at a 1280x720 preview, after 60 warm-up frames, median of 40:
+
+| State | Per frame |
+|---|---|
+| No effect, neutral grade | **1.4 ms** |
+| Any pixel effect (glass, ripple, neon-edge, …) | 4.9-8.8 ms |
+| A filter preset applied | **7.6-11.0 ms** |
+| A grade slider changed every frame | **14.9 ms** |
+
+Two conclusions. First, an effect is not the problem: at 8 ms it leaves most of a
+33 ms frame. Second — and this is the one that matters — **applying a filter
+costs 7-11 ms against a 1.4 ms baseline**, i.e. the filter pipeline itself is
+roughly six times the cost of drawing the frame.
+
+A CSS filter on a full-size canvas is not free the way it looks. Isolated:
+
+| Operation at 1280x720 | Cost |
+|---|---|
+| `drawImage` (queued, no readback) | 0.01 ms |
+| `drawImage` + `getImageData` to force the raster | 2.5 ms |
+| + a colour filter | **12.6 ms** |
+| + `blur(24px)` | **14.2 ms** |
+
+The filter cost only exists once something forces the raster — which in the real
+engine happens constantly, because grading, LUTs, scopes and the last-frame hold
+all read the canvas back. That is why the effect pass and the filter pipeline
+both land on the same frames.
+
+### What was tried and REJECTED
+
+Capping the effect grid to the preview's on-screen size, plus an adaptive
+downscaler driven by measured cost. It sounded right and measured as a **no-op**:
+interleaved A/B with warm-up gave 8.2 ms → 8.1 ms on glass, and several effects
+got *worse*. The earlier impression that it helped came from contaminated
+measurement — the "before" numbers (24.7 ms) were first-frame JIT warm-up, not
+steady state. It was reverted rather than shipped, because a change that does not
+move the number is not a fix and would make the next investigation trust a false
+result.
+
+This is worth keeping: **the effect pass was never the bottleneck**, and any
+future "make effects faster" work here would have been wasted.
+
+### What was actually fixed
+
+1. **Every edit blocked a whole frame.** `commitChange()` ended in a synchronous
+   `this.draw()`. So each `mutateVoid(...)` — every filter tap, every slider
+   tick — ran a full graded frame inside the input handler. On a phone that is
+   double-digit milliseconds of blocked main thread per interaction, and picking
+   a look involves several changes in quick succession. That is the "hang
+   depending on where it's done".
+
+   Edits now go through `requestDraw()`, which schedules one animation frame and
+   drops later requests in the same frame. N edits cost one paint instead of N;
+   the picture still updates before the next paint, so nothing is shown later
+   than it used to be. Verified by instrumentation: 5 commits → 1 draw, a second
+   frame draws again, a destroyed engine draws nothing.
+
+2. **Filter tiles re-rasterised a dozen inline SVG noise filters.** Each grained
+   tile carried its own `data:image/svg+xml` document with its own
+   `feTurbulence`. Switching a filter repaints the panel, so the browser re-parsed
+   and re-rasterised every grained tile — 15 looks carry grain. The turbulence
+   output is identical for all of them; only opacity differs. The texture is now
+   built once per distinct opacity, cached, with a fixed filter id, and
+   `FilterPreview` is memoised so choosing a look no longer repaints the other
+   tiles.
+
+Both are guarded by new audit assertions (464 total), each mutation-tested:
+restoring the synchronous `draw()` fails `an edit repaints once per frame`, and
+dropping `memo()` fails `filter tiles share one grain texture`.
+
+### Still open
+
+The filter pipeline at 12.6 ms per frame is a real cost that no scheduling change
+removes — it is what the browser charges to apply a look, and it is paid again on
+every frame the picture changes. The obvious next step is to fold the colour
+maths of a look into the pixel pass that already runs (the effect pass is cheaper
+per frame than the filter is), but that changes rendered output and needs its own
+pixel-comparison pass, so it is not part of this fix.

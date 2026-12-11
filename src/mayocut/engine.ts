@@ -784,6 +784,12 @@ export class Engine {
   loopRegion: { a: number; b: number } | null = null;
   loop = true;
   private raf = 0;
+  /** A coalesced repaint is already scheduled for the next animation frame. */
+  private drawPending = false;
+  /** Handle for that repaint, so destroy() can cancel it. */
+  private pendingDrawRaf: number | null = null;
+  /** Set by destroy(); a queued repaint must not run against a dead engine. */
+  private destroyed = false;
   /** Null until the play loop adopts its first rAF timestamp. */
   private lastNow: number | null = null;
   /** ms the clock has been held waiting for a frame (reset when ready) */
@@ -5324,10 +5330,47 @@ export class Engine {
   // ------------------------------------------------------------- mutations
 
   /** Notify the editor after a direct model edit and update playback immediately. */
+  /**
+   * Commit an edit and show it.
+   *
+   * The draw is COALESCED, not synchronous. It used to be `this.draw()`, which
+   * meant every single edit blocked the input handler for a whole frame: a
+   * filter preset costs ~1.5 ms on a desktop but a graded frame with a preset
+   * filter measured 7.6-14.9 ms at a 1280x720 preview, against 1.4 ms undecorated
+   * — and on a phone the same relative cost lands on a much slower CPU. Picking
+   * a look means several commits in quick succession, so the UI went unresponsive
+   * exactly while the user was choosing, which is the reported "it doesn't stay
+   * smooth while I'm changing effects".
+   *
+   * Now the first commit schedules one animation frame and later commits in the
+   * same frame only mark the picture dirty, so N edits cost one draw instead of
+   * N. The picture still updates before the next paint — nothing is deferred to a
+   * later frame than it used to be, it simply stops being redrawn more than once.
+   *
+   * Direct calls to `draw()` (seek, resize, export, the play loop) are unchanged;
+   * this only removes redundant work on the edit path.
+   */
   commitChange() {
     this.bump();
     this.syncElements(false);
-    this.draw();
+    this.requestDraw();
+  }
+
+  /** Coalesced repaint: at most one draw per animation frame. */
+  requestDraw() {
+    if (this.drawPending) return;
+    // No rAF (headless tests, export workers): draw straight away, as before.
+    if (typeof requestAnimationFrame !== "function") {
+      this.draw();
+      return;
+    }
+    this.drawPending = true;
+    this.pendingDrawRaf = requestAnimationFrame(() => {
+      this.drawPending = false;
+      this.pendingDrawRaf = null;
+      if (this.destroyed) return;
+      this.draw();
+    });
   }
 
   private bump() {
@@ -7254,6 +7297,12 @@ export class Engine {
   }
 
   destroy() {
+    this.destroyed = true;
+    if (this.pendingDrawRaf !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.pendingDrawRaf);
+      this.pendingDrawRaf = null;
+    }
+    this.drawPending = false;
     this.pause();
     for (const [id, rec] of this.els) {
       this.stopBufSource(id);

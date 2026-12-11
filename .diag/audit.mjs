@@ -4062,16 +4062,17 @@ await t('the filter tile grain is a well-formed data URI (a broken one renders b
   assert.ok(at > 0, 'the tile grain data URI is gone — update this test');
   // the JSX splices the strength in as a literal; settle that expression first
   const raw = src.slice(at + marker.length, at + 400);
-  const settled = raw.replace(/'"+\s*\+\s*grain\.toFixed\(2\)\s*\+\s*"'/g, "'0.20'");
+  // The markup is now built by grainTile() with a `${key.toFixed(2)}` splice.
+  const settled = raw.replace(/\$\{key\.toFixed\(2\)\}/g, "0.20");
   const END = "'/></svg>";
   const cut = settled.indexOf(END);
   assert.ok(cut > 0, 'the grain svg lost its closing tag');
   const svg = settled.slice(0, cut + END.length);
   assert.ok(svg.startsWith("<svg"), 'the data URI does not begin with <svg');
   assert.ok(svg.endsWith("</svg>"), 'the data URI does not end with </svg>');
-  assert.match(svg, /<filter id='n'>/);
+  assert.match(svg, /<filter id='g'>/);
   assert.match(svg, /<feTurbulence[^>]*\/>/, 'no turbulence primitive — the grain would be a flat tint');
-  assert.match(svg, /filter='url\(%23n\)'/, 'the rect does not reference the noise filter');
+  assert.match(svg, /filter='url\(%23g\)'/, 'the rect does not reference the noise filter');
   assert.match(svg, /opacity='0\.20'/, 'the strength expression did not settle into the markup');
   const opens = (svg.match(/</g) ?? []).length;
   const closes = (svg.match(/>/g) ?? []).length;
@@ -5538,6 +5539,38 @@ await t('jszip is loaded on demand, never statically imported', () => {
   const src = readFileSync('src/routes/console.tsx', 'utf8');
   assert.ok(!/^import JSZip from "jszip"/m.test(src), 'static jszip adds 354 KB to startup');
   assert.ok(/await import\("jszip"\)/.test(src));
+});
+
+// ================= smooth while editing ====================================
+// "when you constantly change effects/filters the playback isn't smooth again".
+// Two measured causes, both pinned here so they cannot come back silently.
+console.log('smooth editing');
+await t('an edit repaints once per frame, not once per edit', () => {
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  const body = src.slice(src.indexOf('commitChange() {'), src.indexOf('commitChange() {') + 400);
+  assert.ok(
+    !/commitChange\(\)\s*\{[^}]*this\.draw\(\)/s.test(body),
+    'commitChange must not draw synchronously — every edit would block a whole frame',
+  );
+  assert.ok(/this\.requestDraw\(\)/.test(body), 'commitChange must go through the coalescer');
+  // ...and the coalescer must actually coalesce.
+  const rd = src.slice(src.indexOf('requestDraw() {'), src.indexOf('requestDraw() {') + 600);
+  assert.ok(/if \(this\.drawPending\) return;/.test(rd), 'requestDraw must drop redundant repaints');
+  assert.ok(/requestAnimationFrame/.test(rd), 'requestDraw must schedule a frame');
+  assert.ok(/destroyed/.test(rd), 'a queued repaint must not run against a destroyed engine');
+});
+await t('filter tiles share one grain texture instead of one each', () => {
+  const src = readFileSync('src/mayocut/components/Library.tsx', 'utf8');
+  // Every grained tile used to inline its own SVG with its own feTurbulence,
+  // and switching filters repainted all of them.
+  assert.ok(/function grainTile\(/.test(src), 'the grain texture must come from one cached builder');
+  assert.ok(/grainTileCache/.test(src), 'the texture must be cached, not rebuilt per tile');
+  assert.ok(/backgroundImage: grainTile\(grain\)/.test(src), 'the tile must use the shared texture');
+  assert.ok(
+    !/backgroundImage:\s*\n?\s*"url\(\\"data:image\/svg/.test(src),
+    'a per-tile inline grain SVG would be re-parsed for every grained tile',
+  );
+  assert.ok(/export const FilterPreview = memo\(/.test(src), 'FilterPreview must be memoised');
 });
 
 console.log(`\nAUDIT: ${passed} passed, ${failed} failed`);
