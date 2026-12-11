@@ -9,7 +9,6 @@ import {
 } from "@/lib/integrations.functions";
 import { githubStatus, githubListRepos, githubImportRepo } from "@/lib/github.functions";
 import { consoleChat } from "@/lib/console.functions";
-import JSZip from "jszip";
 import {
   ArrowLeft,
   Bot,
@@ -165,6 +164,9 @@ function ConsolePage() {
       const lower = f.name.toLowerCase();
       try {
         if (lower.endsWith(".zip")) {
+          // Loaded on demand: a zip attachment is a rare path, and a static
+          // import put 354 KB of jszip in the startup chunk of every page.
+          const { default: JSZip } = await import("jszip");
           const zip = await JSZip.loadAsync(await f.arrayBuffer());
           const entries = Object.values(zip.files).filter((z) => !z.dir);
           const listing = entries.map((z) => z.name).join("\n");

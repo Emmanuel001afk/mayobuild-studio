@@ -10,7 +10,7 @@
 // denoised, and re-encoded to WAV, becoming a new media item the clip can
 // reference. Playback and exports then use the clean audio everywhere.
 
-import { Rnnoise } from "@shiguredo/rnnoise-wasm";
+import type { Rnnoise as RnnoiseInstance } from "@shiguredo/rnnoise-wasm";
 
 const TARGET_RATE = 48000;
 
@@ -22,10 +22,33 @@ export interface DenoiseResult {
   samples: Float32Array; // denoised mono at the source rate (for wave/rms)
 }
 
-let rnPromise: Promise<Rnnoise> | null = null;
+let rnPromise: Promise<RnnoiseInstance> | null = null;
 
-function loadRnnoise(): Promise<Rnnoise> {
-  if (!rnPromise) rnPromise = Rnnoise.load();
+/**
+ * Load the RNNoise wasm ON DEMAND.
+ *
+ * This is a dynamic import, and it is the single most important import in the
+ * file. `@shiguredo/rnnoise-wasm` ships its wasm as a ~4.8 MB base64 string
+ * INLINED in the JS module, and the static `import { Rnnoise }` this replaces
+ * made that module a dependency of the editor route. Measured on the shipped
+ * shell bundle: 4722 KB of the main chunk — 58% of 8.0 MB total — was the
+ * rnnoise base64 blob, parsed and compiled on every launch, on every page,
+ * for a feature (batch denoise) most sessions never touch. That is what made
+ * the phone build slow to start and hungry for memory.
+ *
+ * Denoise stays fully offline and byte-identical; only the moment of loading
+ * changed. The chunk is fetched from the bundle itself, so there is no network
+ * dependency and the packaged APK/EXE still work with no signal.
+ */
+function loadRnnoise(): Promise<RnnoiseInstance> {
+  if (!rnPromise) {
+    rnPromise = import("@shiguredo/rnnoise-wasm").then((m) => m.Rnnoise.load());
+    // A failed load must not poison the memo, or every later retry returns the
+    // same rejected promise and denoise is dead for the session.
+    rnPromise.catch(() => {
+      rnPromise = null;
+    });
+  }
   return rnPromise;
 }
 

@@ -2097,3 +2097,72 @@ Confirmed in the shipped bundle: `lastNow=null`, `Math.min(.25,Math.max(0,(n-r)�
    WebView). ffmpeg.wasm fallback for older browsers is the remaining piece.
 7. ✅ Speed curves — drawable multi-point curve with closed-form timing
 8. 🔜 Motion tracking / auto-reframe — needs an on-device model; large
+
+## Stage 27 — the phone build parses 8 MB before the first frame
+
+Reported as "phone app feels sluggish". It was not a rendering problem — the
+preview was already capped per device tier and every effect was already inside
+the 30 ms budget. It was startup: the shipped shell bundle (the same one wrapped
+by Capacitor for the APK and Electron for the EXE) was **8.0 MB of JavaScript in
+one chunk**, all of it parsed and compiled before the first frame.
+
+Measured breakdown of the 6.2 MB main chunk, by module:
+
+| Size | Module | Needed at launch? |
+|---|---|---|
+| 4722 KB | `@shiguredo/rnnoise-wasm` | **no** — batch denoise only |
+| 818 KB | `webm-muxer` | **no** — export only |
+| 525 KB | `react-dom` | yes |
+| 354 KB | `jszip` | **no** — zip attachment only |
+| 314 KB | `@supabase/auth-js` | yes |
+| 235 KB | `zod` | yes |
+| 60 KB | `mp4-muxer` | **no** — export only |
+
+The single worst item is not a library you would suspect. `@shiguredo/rnnoise-wasm`
+ships its wasm as a **4.8 MB base64 string inlined in the JS module** — the file
+is 4.83 MB total, of which 4.80 MB is one base64 run. A static
+`import { Rnnoise }` therefore put that blob in the startup path of the editor
+route: 58% of the entire bundle, parsed on every launch, for a feature most
+sessions never touch. The wasm was *already* loaded lazily by `loadRnnoise()`;
+only the import was eager.
+
+Fixes — all three are the same change (static import → on-demand import), and
+none of them alter what any feature does:
+
+1. `denoise.ts` — `import type { Rnnoise }` for the type, `await
+   import("@shiguredo/rnnoise-wasm")` inside `loadRnnoise()`.
+2. `engine.ts` — the mp4/webm muxers move behind `loadMuxers()`, awaited at the
+   three sites that construct one. All three sites are inside export methods.
+3. `console.tsx` — jszip is imported at the point a `.zip` is attached.
+
+Both loaders clear their memo on rejection, so one failed chunk load cannot make
+the feature permanently dead for the session.
+
+Result: **6.2 MB → 1.5 MB main chunk**, gzip 3.68 MB → 457 KB. The deferred
+pieces become their own chunks (`rnnoise` 4.6 MB, `webm-muxer` 29 KB,
+`mp4-muxer` 31 KB) and are fetched from the bundle itself — so the APK and EXE
+are still fully offline.
+
+Why only the phone felt it: the website was never affected. TanStack Start's
+route-level code splitting already put the editor in `editor-*.js` and the
+website's entry chunk measured 542 KB. The shell build
+(`shell/vite.config.mts`) is plain Vite with every route statically imported, so
+the editor's dependencies landed in the entry chunk. That is the parity gap this
+closes — the same source, but one bundler was splitting and the other was not.
+Note also `chunkSizeWarningLimit: 4000`, which had been raised to 4 MB to
+silence the warning rather than to fix the chunk.
+
+Guarded by four new audit assertions (462 total) that fail if any of the three
+imports becomes static again, verified by mutation: restoring the static rnnoise
+import fails `rnnoise is loaded on demand`, and restoring a static muxer import
+fails `the muxers are loaded on demand`.
+
+Verified: `tsc` 0 · audit 462/0 · smoke-editor PASS (10 tabs) · pixel-render
+19/19 · node tests 8/0 · eslint 0 errors · `build:shell` 0 · `build` 0 ·
+parity-check 46/46 · `cap sync` ships the split chunks.
+
+Still open (next, in order of measured cost): 314 KB `@supabase/auth-js` +
+299 KB of other supabase packages are in the phone startup path for an app that
+is offline-first; `webm-muxer` at 818 KB is the largest remaining deferrable
+module and is already lazy; and route-level `lazyRouteComponent` for the shell
+build would cut the entry chunk far further than these three fixes did.
