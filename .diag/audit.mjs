@@ -5501,5 +5501,44 @@ await t('a throw in the play loop stops the transport instead of zombie-ing it',
   assert.match(stop, /onPlayingChange\?\.\(false\)/, 'recovery must tell the UI playback stopped');
 });
 
+
+
+// ================= startup cost: nothing heavy may be eagerly imported ======
+// The phone build felt sluggish for one measured reason: the shipped shell
+// bundle parsed ~8 MB of JavaScript before the first frame, and 58% of it was a
+// 4.7 MB base64 wasm blob (rnnoise) that most sessions never use. These
+// assertions pin the fix at the source level, because a bundle-size regression
+// is invisible to every other test in this file — the app still "works", it
+// just starts slowly.
+console.log('startup cost (eager imports)');
+await t('rnnoise is loaded on demand, never statically imported', () => {
+  const src = readFileSync('src/mayocut/denoise.ts', 'utf8');
+  assert.ok(
+    !/^import\s+\{[^}]*Rnnoise[^}]*\}\s+from\s+"@shiguredo\/rnnoise-wasm"/m.test(src),
+    'a static Rnnoise import puts 4.7 MB of base64 wasm in the startup chunk',
+  );
+  assert.ok(/import\("@shiguredo\/rnnoise-wasm"\)/.test(src), 'must dynamic-import the wasm');
+  assert.ok(/import type \{/.test(src), 'types can stay static — they erase at build');
+});
+await t('a failed dynamic load does not poison the memo', () => {
+  const den = readFileSync('src/mayocut/denoise.ts', 'utf8');
+  assert.ok(/rnPromise\.catch\(\(\) => \{/.test(den), 'denoise must clear the memo on failure');
+  const eng = readFileSync('src/mayocut/engine.ts', 'utf8');
+  assert.ok(/muxersPromise\.catch\(\(\) => \{/.test(eng), 'muxers must clear the memo on failure');
+});
+await t('the muxers are loaded on demand, never statically imported', () => {
+  const src = readFileSync('src/mayocut/engine.ts', 'utf8');
+  assert.ok(
+    !/^import\s+\{[^}]*\}\s+from\s+"(mp4|webm)-muxer"/m.test(src),
+    'static muxer imports put 878 KB in the editor startup path',
+  );
+  assert.ok(/import\("mp4-muxer"\)/.test(src) && /import\("webm-muxer"\)/.test(src));
+});
+await t('jszip is loaded on demand, never statically imported', () => {
+  const src = readFileSync('src/routes/console.tsx', 'utf8');
+  assert.ok(!/^import JSZip from "jszip"/m.test(src), 'static jszip adds 354 KB to startup');
+  assert.ok(/await import\("jszip"\)/.test(src));
+});
+
 console.log(`\nAUDIT: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

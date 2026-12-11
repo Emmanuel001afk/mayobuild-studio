@@ -3,8 +3,34 @@
 // No server, no database: media lives in IndexedDB, export is canvas + WebAudio
 // (WebM via MediaRecorder, MP4 via WebCodecs + mp4-muxer).
 
-import { Muxer, ArrayBufferTarget } from "mp4-muxer";
-import { Muxer as WebmMuxer, ArrayBufferTarget as WebmTarget } from "webm-muxer";
+// Muxers are imported on demand, not at module load.
+//
+// mp4-muxer (60 KB) + webm-muxer (818 KB) are only ever touched inside an
+// export. Statically importing them put 878 KB into the startup path of the
+// editor route — the single largest remaining item in the main chunk after the
+// rnnoise blob was moved out — for code that cannot possibly run until the user
+// presses Export. They are now resolved at the moment of use.
+type Muxers = {
+  Mp4: typeof import("mp4-muxer");
+  Webm: typeof import("webm-muxer");
+};
+
+let muxersPromise: Promise<Muxers> | null = null;
+
+/** Load both muxers once, on first export. Kept in the bundle, so still offline. */
+function loadMuxers(): Promise<Muxers> {
+  if (!muxersPromise) {
+    muxersPromise = Promise.all([import("mp4-muxer"), import("webm-muxer")]).then(
+      ([Mp4, Webm]) => ({ Mp4, Webm }),
+    );
+    // Never cache a rejection: a transient chunk-load failure would otherwise
+    // make export permanently dead for the session.
+    muxersPromise.catch(() => {
+      muxersPromise = null;
+    });
+  }
+  return muxersPromise;
+}
 import {
   ASPECTS,
   DEFAULT_ADJUST,
@@ -6217,8 +6243,9 @@ export class Engine {
     const audio = await this.renderOfflineAudioTrack();
     const sampleRate = audio?.sampleRate ?? 48000;
 
-    const target = new ArrayBufferTarget();
-    const muxer = new Muxer({
+    const { Mp4: _mp4 } = await loadMuxers();
+    const target = new _mp4.ArrayBufferTarget();
+    const muxer = new _mp4.Muxer({
       target,
       video: { codec: "avc", width: W, height: H, frameRate: fps },
       ...(audio ? { audio: { codec: "aac" as const, numberOfChannels: 2, sampleRate } } : {}),
@@ -6404,8 +6431,9 @@ export class Engine {
       audio.sampleRate = opusRate;
     }
 
-    const target = new WebmTarget();
-    const muxer = new WebmMuxer({
+    const { Webm: _webm } = await loadMuxers();
+    const target = new _webm.ArrayBufferTarget();
+    const muxer = new _webm.Muxer({
       target,
       video: { codec: vp.mkv, width: W, height: H, frameRate: fps },
       ...(audio
@@ -6586,8 +6614,9 @@ export class Engine {
       this.seek(0);
       await this.prepareExportFrame();
 
-      const target = new ArrayBufferTarget();
-      const muxer = new Muxer({
+      const { Mp4: _mp4r } = await loadMuxers();
+      const target = new _mp4r.ArrayBufferTarget();
+      const muxer = new _mp4r.Muxer({
         target,
         video: { codec: "avc", width: W, height: H, frameRate: opts.fps },
         audio: { codec: "aac", numberOfChannels: 2, sampleRate: this.audioCtx.sampleRate },
